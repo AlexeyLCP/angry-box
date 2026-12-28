@@ -10,10 +10,13 @@ mod crypto;
 mod foreign;
 mod i18n;
 mod inspect;
+mod install;
 mod model;
+mod presets;
 mod singbox;
 mod ssh;
 mod store;
+mod subs;
 mod usersvc;
 mod web;
 
@@ -39,6 +42,11 @@ USAGE:
                                                   деплой sing-box конфига: backup →
                                                   upload → check → restart → probe,
                                                   rollback на любом фейле (правило #7)
+    angry-box ssh replace-panel --addr A --user U --key K [--sudo] [--file PATH] [--node ID]
+                                                  заменить стороннюю панель нашим
+                                                  стеком: импорт настроек → стоп
+                                                  панели → деплой sing-box → конфиг;
+                                                  фейл → панель восстановлена
 ";
 
 #[tokio::main]
@@ -58,6 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("inspect") => ssh_inspect(&args).await,
             Some("adopt-panel") => ssh_adopt_panel(&args).await,
             Some("apply") => ssh_apply(&args).await,
+            Some("replace-panel") => ssh_replace_panel(&args).await,
             _ => usage(),
         },
         "-h" | "--help" | "help" => {
@@ -382,6 +391,70 @@ async fn ssh_apply(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// ssh replace-panel: «Заменить панель» (запрос владельца v2). Скачивает БД
+/// панели → импорт → стоп панели → деплой нашего sing-box → конфиг из
+/// импорта (с rollback) → сохранение импорта в стор. Фейл → панель восстановлена.
+async fn ssh_replace_panel(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = flag(args, "--addr").unwrap_or_default();
+    let user = flag(args, "--user").unwrap_or_else(|| "root".into());
+    let key = flag(args, "--key").unwrap_or_default();
+    let node_id = flag(args, "--node").unwrap_or_default();
+    let use_sudo = args.iter().any(|a| a == "--sudo");
+    if addr.is_empty() || key.is_empty() {
+        usage();
+    }
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    let sf = Arc::new(Mutex::new(match store::read_store_typed(&sp) {
+        Ok((sf, _)) => sf,
+        Err(_) => model::StoreFile::new(),
+    }));
+
+    let cred = ssh::resolve_credential(
+        &key,
+        &sf.lock()
+            .unwrap()
+            .settings
+            .as_ref()
+            .map(|s| s.ssh_keys.clone())
+            .unwrap_or_default(),
+    )?;
+    let mut client = ssh::SshClient::connect(
+        &addr,
+        &user,
+        &cred,
+        Box::new(ssh::StoreGate { store: sf.clone() }),
+    )
+    .await?;
+    let data = client.download_file(inspect::PANEL_DB_PATH).await?;
+    let nid = if node_id.is_empty() { &addr } else { &node_id };
+    let result = install::replace_panel(&mut client, use_sudo, &data, nid, inspect::PANEL_UNIT).await;
+    client.close().await;
+
+    match result {
+        Ok(rep) => {
+            for s in &rep.steps {
+                println!("  • {s}");
+            }
+            // Настройки сохранены: импорт вливаем в стор
+            let (ib, us, rr) = {
+                let mut sf = sf.lock().unwrap();
+                let counts = foreign::apply_panel_import(&mut sf, nid, &rep.imported);
+                store::write_store_file(&sp, &sf)?;
+                counts
+            };
+            println!("== заменено. В стор: инбаундов {ib}, юзеров {us}, правил {rr}");
+            Ok(())
+        }
+        Err(e) => {
+            // Фейл — но импорт всё равно сохраняем (настройки не теряются)
+            eprintln!("замена НЕ удалась: {e}");
+            Err(e.into())
+        }
+    }
 }
 
 /// ssh probe: dial + TOFU + uname. Живая проверка шага 3 (руками на стенде).

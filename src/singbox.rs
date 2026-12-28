@@ -1067,6 +1067,20 @@ pub fn generate_merged_node(
     })
 }
 
+/// Рендер для флоу «Заменить панель»: инбаунды из импорта + его же юзеры
+/// (per-user Users[]). Без mtproxy node-level (импорт кладёт mtproxy как
+/// обычный инбаунд; список из стора подтянется при следующем merged-рендере).
+pub fn generate_merged_node_from_imports(
+    imported: &crate::foreign::PanelImportResult,
+) -> Result<SingboxConfig, String> {
+    let node = crate::model::NodeInfo {
+        host: crate::model::Host { id: "replace".into(), ..Default::default() },
+        inbounds: crate::model::List(imported.node_inbounds.clone()),
+        ..Default::default()
+    };
+    generate_merged_node(&node, &imported.users, &[], &RoutingPlan::default(), "")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

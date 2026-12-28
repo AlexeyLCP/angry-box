@@ -28,7 +28,16 @@ truth — в v2 source of truth = фактическое состояние се
    (awg-multi-script, awg-toolza3.0, telemt-manager, naiv, keenetic-info),
    панели 3x-ui / lucx-ui / x-ui-семейства и любые другие найденные панели
    и бинари.
-7. **Мобильное приложение — позже.** Не строим, но хендлеры сразу
+7. **Единая модель инбаундов/аутбаундов (владелец, 2026-12-28):** разницы
+   между «пользовательским» и «транспортным» (между нодами) НЕТ — всё
+   отображается как инбаунды и аутбаунды одного списка. Цепь = проводка
+   outbound→inbound между нодами, не отдельная сущность уровней v1.
+8. **Пресеты амнезии — из трёх источников (владелец, 2026-12-28):**
+   phenomenonRT (github.com/phenomenonRT/phenomenonrt.github.io, generatorM —
+   самые актуальные) → lucx-ui (github.com/AlexeyLCP/lucx-ui) → pumbax
+   (github.com/pumbax, скрипты awg-multi/awg-toolza). Каталог — данные;
+   правило выбора: phenomenonRT > lucx-ui > pumbax.
+9. **Мобильное приложение — позже.** Не строим, но хендлеры сразу
    API-дружелюбны (HTMX-фрагмент или JSON из одного обработчика), чтобы
    мобильный клиент лёг на тот же API.
 
@@ -78,12 +87,12 @@ Naive+Mieru.
    новая панель/тулза = запись REGISTRY. Знания обновляются в NodeInfo
    (утилиты) через apply_knowledge; live-проверка: `angry-box ssh inspect`.
 5. [x] Адаптеры управления сторонними установками: observed→managed→adopted
-   → `src/foreign.rs`. Импорт 3x-ui/lucx-ui: SQLite БД (rusqlite bundled)
-   → inbounds→NodeInbound (vless+reality с приватником/shortId, naive/mieru/
-   trusttunnel с НОВЫМИ кредами, mtproto→mtproxy секрет+домен), клиенты→User
-   (дедуп tg/email со слиянием ключ-стилей, трафик фолдится 1 раз, first_use),
-   routing (только direct/block, geosite/geoip)→RouteRule. Managed:
-   systemctl-опции unit_action/unit_is_active. CLI: `ssh adopt-panel`.
+   → `src/foreign.rs` + «Заменить панель» (`src/install.rs`, запрос
+   владельца 2026-12-28): сохранить настройки (импорт БД) → бэкап DB →
+   стоп+disable чужой панели → деплой нашего sing-box (бинарь amnezia-box
+   с sha256 fail-closed пинами, systemd unit) → конфиг из импорта с
+   rollback → фейл = панель восстановлена (enable+start). CLI:
+   `ssh replace-panel`; UI: кнопка «Заменить» на карточке ноды.
    Правило #6: отчёт обо всём пропущенном.
 6. [~] Генерация конфигов sing-box/AWG — СРЕЗЫ 1-3 ГОТОВЫ (`src/crypto.rs`,
    `src/awg.rs`, `src/singbox.rs`): cryptogen (golden), AWG-конфы (golden),
@@ -91,9 +100,14 @@ Naive+Mieru.
    (vless shared+per-user dedupe, naive/mieru/trusttunnel creds), AWG
    TUN-overlay (tun-in/mixed/auto_route/exit-interfaces/fallback/forward,
    sniff+hijack-dns), RoutingPlan routing/DNS (rule_set .srs URLs),
-   node-level mtproxy ("ee"+hex+hex), generate_merged_node. Осталось:
-   chains/roles (transit-аутбаунды merged для цепей), AWG3Mode userspace
-   endpoint, XHTTP transport, пресеты.
+   node-level mtproxy ("ee"+hex+hex), generate_merged_node. ПРЕСЕТЫ:
+   phenomenonRT генератор портирован (`src/presets.rs`, golden с
+   mimicry.py — bit-совместимый PRNG xmur3+mulberry32, профили bedrock/java,
+   режимы fast/balanced/stealth, RakNet I1-I5, HPK/CPA/RT/таймеры, checks);
+   закон п.8: phenomenonRT > lucx-ui > pumbax — статические каталоги
+   lucx-ui/pumbax добавить в тот же реестр. Осталось: chains/roles
+   (transit-аутбаунды merged для цепей), AWG3Mode userspace endpoint,
+   XHTTP transport, полный каталог пресетов lucx-ui/pumbax.
 7. [x] Applier: push + rollback (правило #7) → `src/applier.rs`
    (эталон: applier_push.go). Последовательность: backup(cp, сохраняется) →
    upload (sudo=tmp+cp) → sing-box check (оба потока) → rollback на фейле →
@@ -105,7 +119,14 @@ Naive+Mieru.
    клиенты (add-форма, клиентские URI), i18n en/ru. HTMX + Tailwind/DaisyUI.
    Осталось: страницы chains/settings, HTMX-фрагменты карточек, adopted-
    карточки из inspect, подписки (шаг 9).
-9. Подписки per-user (выбор нод; форматы raw/b64/clash/singbox).
+9. [x] Подписки per-user → `src/subs.rs` (порт subscription.go + sub_clash.go +
+   sub_singbox.go): collect_user_links (единый источник ссылок), форматы
+   raw/b64/clash (AWG wireguard+amnezia-wg-option, vless-reality)/singbox
+   (SFA-конфиг, urltest при >1)/vpn/html; Profile-Title + Subscription-Userinfo
+   заголовки; UA-нотация формата; статусы disabled/expired/limited → 404;
+   lazy-минтинг токена + штамп first_use при первом fetch. UI: страница
+   /ui/subs + публичный /sub/{token}. Пуш на ноды (caddy /opt/angry-box/sub,
+   clean-slate) — push_node_subscriptions (CLI wiring — шаг 10).
 10. Установка на сервер: bot / panel (headless + relay).
 11. Телеграм-бот (teloxide; эталон internal/bot).
 

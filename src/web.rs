@@ -15,7 +15,9 @@
 use crate::i18n::{normalize, t, Lang};
 use crate::model::StoreFile;
 use crate::store;
+use crate::subs;
 use crate::usersvc;
+use crate::foreign;
 use crate::singbox;
 use axum::extract::{Form, Path as AxPath, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -43,9 +45,13 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/login", get(login_page).post(login_submit))
         .route("/ui/logout", get(logout))
         .route("/ui/nodes", get(nodes_page))
-        .route("/ui/nodes/{id}", get(node_detail))
+        .route("/ui/nodes/{id}", get(node_detail).post(node_replace))
         .route("/ui/users", get(users_page).post(user_add))
         .route("/ui/users/{id}/links", get(user_links))
+        .route("/ui/subs", get(subs_page))
+        // ПУБЛИЧНЫЙ эндпоинт (вне auth): клиентские приложения Basic-Auth
+        // не шлют — как в Go (registration на mux напрямую).
+        .route("/sub/{token}", get(sub_endpoint))
         .with_state(state)
 }
 
@@ -140,7 +146,7 @@ fn layout(lang: Lang, title: &str, active: &str, body: &str) -> String {
 <script src=\"https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4\"></script>\
 </head><body class=\"min-h-screen\">\
 <div class=\"navbar bg-base-200\"><div class=\"navbar-start\"><a class=\"btn btn-ghost text-lg\" href=\"/ui\">🦀 angry-box v2</a></div>\
-<div class=\"navbar-center\"><ul class=\"menu menu-horizontal\">{}{}{}{}</ul></div>\
+<div class=\"navbar-center\"><ul class=\"menu menu-horizontal\">{}{}{}{}{}</ul></div>\
 <div class=\"navbar-end\"><a class=\"btn btn-ghost btn-sm\" href=\"/ui/logout\">{}</a></div></div>\
 <div class=\"p-6 max-w-6xl mx-auto\">{body}</div>\
 </body></html>",
@@ -148,6 +154,7 @@ fn layout(lang: Lang, title: &str, active: &str, body: &str) -> String {
         nav("/ui", "nav.dashboard", "dash"),
         nav("/ui/nodes", "nav.nodes", "nodes"),
         nav("/ui/users", "nav.users", "users"),
+        nav("/ui/subs", "nav.subs", "subs"),
         nav("/ui/settings", "nav.settings", "settings"),
         t(lang, "nav.logout"),
         body = body,
@@ -306,7 +313,13 @@ async fn node_detail(
                     "<h1 class=\"text-2xl mb-2\">{}: {}</h1>\
 <p class=\"mb-4 opacity-70\">{} · {}</p>\
 <h2 class=\"text-lg mt-4 mb-2\">{}</h2>{ib_table}\
-<h2 class=\"text-lg mt-4 mb-2\">{}</h2><div class=\"flex gap-2\">{}</div>",
+<h2 class=\"text-lg mt-4 mb-2\">{}</h2><div class=\"flex gap-2\">{}</div>\
+<div class=\"card bg-base-200 p-4 mt-6\">\
+<h2 class=\"text-lg mb-2\">{}</h2>\
+<p class=\"text-sm opacity-70 mb-2\">{}</p>\
+<form method=\"post\" action=\"/ui/nodes/{}/replace\">\
+<button class=\"btn btn-warning\">{} sing-box</button>\
+</form></div>",
                     t(lang, "nodes.detail"),
                     n.host.id,
                     n.host.addr,
@@ -314,6 +327,10 @@ async fn node_detail(
                     t(lang, "nodes.inbounds"),
                     t(lang, "nodes.utilities"),
                     utils.join(" "),
+                    t(lang, "nodes.replace_title"),
+                    t(lang, "nodes.replace_hint"),
+                    n.host.id,
+                    t(lang, "nodes.replace_btn"),
                 )
             }
         };
@@ -321,8 +338,91 @@ async fn node_detail(
     }))
 }
 
-async fn users_page(State(st): State<AppState>, jar: CookieJar) -> Response {
-    authed(&st, &jar, Html({
+/// Кнопка «Заменить» (запрос владельца v2): сохранить настройки панели →/// остановить чужую → наш sing-box → конфиг из импорта; фейл → панель
+/// восстановлена. SSH-креды — из NodeInfo + реестра ключей.
+async fn node_replace(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let sf = Arc::new(Mutex::new(load_store(&st)));
+    let lang = normalize(&sf.lock().unwrap().settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    let host = {
+        let sf = sf.lock().unwrap();
+        match sf.node_infos.iter().find(|n| n.host.id == id) {
+            Some(n) => n.host.clone(),
+            None => return Html(format!("<h1>node {id}: not found</h1>")).into_response(),
+        }
+    };
+
+    let body_result: Result<crate::install::ReplaceReport, String> = async {
+        let cred = {
+            let sf = sf.lock().unwrap();
+            let keys = sf
+                .settings
+                .as_ref()
+                .map(|s| s.ssh_keys.clone())
+                .unwrap_or_default();
+            crate::ssh::resolve_credential(&host.key_path, &keys).map_err(|e| e.to_string())?
+        };
+        let mut client = crate::ssh::SshClient::connect(
+            &host.addr,
+            &host.user,
+            &cred,
+            Box::new(crate::ssh::StoreGate { store: sf.clone() }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let data = client
+            .download_file(crate::inspect::PANEL_DB_PATH)
+            .await
+            .map_err(|e| e.to_string())?;
+        let result = crate::install::replace_panel(
+            &mut client,
+            false,
+            &data,
+            &host.id,
+            crate::inspect::PANEL_UNIT,
+        )
+        .await;
+        client.close().await;
+        result.map_err(|e| e.to_string())
+    }
+    .await;
+
+    let body = match body_result {
+        Ok(rep) => {
+            let (ib, us, rr) = {
+                let mut sf = sf.lock().unwrap();
+                let counts = foreign::apply_panel_import(&mut sf, &host.id, &rep.imported);
+                let _ = save_store(&st, &sf);
+                counts
+            };
+            let steps: String = rep.steps.iter().map(|s| format!("<li>{}</li>", s)).collect();
+            format!(
+                "<div class=\"alert alert-success\">{}: +{} инбаундов, +{} клиентов, +{} правил</div>\
+<ul class=\"list-disc ml-6\">{steps}</ul><a class=\"btn\" href=\"/ui/nodes/{}\">← {}</a>",
+                t(lang, "nodes.replace_done"),
+                ib,
+                us,
+                rr,
+                host.id,
+                t(lang, "nodes.detail"),
+            )
+        }
+        Err(e) => format!(
+            "<div class=\"alert alert-error\">{e}</div><a class=\"btn\" href=\"/ui/nodes/{}\">← {}</a>",
+            host.id,
+            t(lang, "nodes.detail"),
+        ),
+    };
+    Html(layout(lang, &t(lang, "nodes.replace_title"), "nodes", &body)).into_response()
+}
+
+async fn users_page(State(st): State<AppState>, jar: CookieJar) -> Response {    authed(&st, &jar, Html({
         let sf = load_store(&st);
         let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
         let mut rows = String::new();
@@ -490,3 +590,158 @@ async fn user_links(
     }))
 }
 
+
+/// Страница подписок: токен + локальная ссылка /sub/<token> на каждого
+/// клиента. Раздача с нод — caddy /sub/<token> (CLI subs push), панель тоже
+/// раздаёт сама (когда установлена на сервер — шаг 10).
+async fn subs_page(State(st): State<AppState>, jar: CookieJar) -> Response {
+    authed(&st, &jar, Html({
+        let sf = load_store(&st);
+        let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+        let mut rows = String::new();
+        for u in sf.users.iter() {
+            let tok = crate::model::s(&u.subscription_token);
+            let link_cell = if tok.is_empty() {
+                "—".to_string()
+            } else {
+                format!("/sub/{tok} <a class=\"link\" href=\"/sub/{tok}\">открыть</a>")
+            };
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td class=\"font-mono text-xs\">{link_cell}</td><td>{}</td></tr>",
+                u.name,
+                status_badge(u.compute_status(), lang),
+            ));
+        }
+        let table = if sf.users.is_empty() {
+            format!("<div class=\"alert\">{}</div>", t(lang, "subs.none"))
+        } else {
+            format!(
+                "<table class=\"table\"><thead><tr><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>{rows}</tbody></table>",
+                t(lang, "users.name"),
+                t(lang, "subs.link"),
+                t(lang, "users.status"),
+            )
+        };
+        layout(
+            lang,
+            &t(lang, "subs.title"),
+            "subs",
+            &format!(
+                "<h1 class=\"text-2xl mb-4\">{}</h1>{table}\
+<p class=\"text-xs opacity-60 mt-4\">{}</p>",
+                t(lang, "subs.title"),
+                t(lang, "subs.host_hint"),
+            ),
+        )
+    }))
+    .into_response()
+}
+
+/// ПУБЛИЧНЫЙ /sub/{token}: конфиг-блоб клиента по токену (Go:
+/// handleSubscription). Статусы disabled/expired/limited -> 404 (подписка
+/// перестаёт работать при деактивации); start_on_first_use — штамп FirstUseAt
+/// на первом fetch; legacy-юзер без токена — минт на первом fetch.
+async fn sub_endpoint(
+    State(st): State<AppState>,
+    AxPath(token): AxPath<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if token.is_empty() {
+        return not_found();
+    }
+    let mut sf = load_store(&st);
+    let Some(pos) = sf
+        .users
+        .iter()
+        .position(|u| crate::model::s(&u.subscription_token) == token)
+    else {
+        return not_found(); // неизвестный токен — не раскрываем существование
+    };
+    {
+        let u = &sf.users[pos];
+        match u.compute_status() {
+            "disabled" | "expired" | "limited" => return not_found(),
+            _ => {}
+        }
+    }
+    // lazy backfill токена + штамп first_use (Go: SaveUser)
+    let u = &mut sf.users[pos];
+    let mut dirty = false;
+    if crate::model::s(&u.subscription_token).is_empty() {
+        u.subscription_token = Some(usersvc::mint_subscription_token());
+        dirty = true;
+    }
+    if crate::model::s(&u.expire_strategy) == crate::model::panel::EXPIRE_START_ON_FIRST_USE
+        && !crate::model::is_set(&u.first_use_at)
+    {
+        u.first_use_at = Some(crate::ssh::now_rfc3339());
+        dirty = true;
+    }
+    if dirty {
+        let _ = save_store(&st, &sf);
+    }
+    let u = sf.users[pos].clone();
+
+    let links = subs::collect_user_links(&sf, &u);
+    if links.is_empty() {
+        return not_found();
+    }
+
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let accept = headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let format = if subs::wants_html_sub(accept, ua) {
+        "html"
+    } else {
+        subs::default_sub_format_by_ua(ua)
+    };
+
+    let blobs = subs::render_blobs(&u, &links);
+    let (ct, disp, body) = match format {
+        "vpn" => ("text/plain; charset=utf-8", "inline", blobs.vpn),
+        "clash" | "clashmeta" | "mihomo" => (
+            "text/yaml; charset=utf-8",
+            "attachment; filename=\"clash.yaml\"",
+            blobs.clash,
+        ),
+        "singbox" | "sing-box" | "sfa" | "sfi" => {
+            if blobs.singbox.is_empty() {
+                return not_found();
+            }
+            (
+                "application/json; charset=utf-8",
+                "attachment; filename=\"config.json\"",
+                blobs.singbox,
+            )
+        }
+        "html" => ("text/html; charset=utf-8", "inline", blobs.html),
+        "base64" => ("text/plain; charset=utf-8", "attachment; filename=\"sub\"", blobs.b64),
+        _ => ("text/plain; charset=utf-8", "inline", blobs.raw),
+    };
+    let mut resp = (axum::http::StatusCode::OK, body).into_response();
+    if let Ok(v) = ct.parse() {
+        resp.headers_mut().insert(axum::http::header::CONTENT_TYPE, v);
+    }
+    if let Ok(v) = disp.parse() {
+        resp.headers_mut()
+            .insert(axum::http::header::CONTENT_DISPOSITION, v);
+    }
+    for (k, v) in subs::sub_info_headers(&u) {
+        if let (Ok(name), Ok(val)) = (
+            axum::http::header::HeaderName::try_from(k.as_str()),
+            axum::http::HeaderValue::try_from(v),
+        ) {
+            resp.headers_mut().insert(name, val);
+        }
+    }
+    resp
+}
+
+fn not_found() -> Response {
+    (axum::http::StatusCode::NOT_FOUND, "not found").into_response()
+}
