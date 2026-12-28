@@ -8,13 +8,16 @@ mod applier;
 mod awg;
 mod crypto;
 mod foreign;
+mod i18n;
 mod inspect;
 mod model;
 mod singbox;
 mod ssh;
 mod store;
+mod usersvc;
 mod web;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -89,9 +92,34 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     // Как в Go: serve вызывает EnsureStoreKey — демон никогда не пишет plaintext.
     store::ensure_store_key(&sp)?;
+    // Первый запуск: пустой admin_password_hash → генерируем пароль, печатаем
+    // ОДИН раз в консоль (Go-поведение), открытой двери нет.
+    let mut sf = store::read_store_typed(&sp).map(|(s, _)| s).unwrap_or_default();
+    let need_password = sf
+        .settings
+        .as_ref()
+        .map(|s| s.admin_password_hash.is_empty())
+        .unwrap_or(true);
+    if need_password {
+        let pw = crypto::proxy_password();
+        let hash = bcrypt::hash(&pw, 10)?;
+        sf.settings
+            .get_or_insert_with(Default::default)
+            .admin_password_hash = hash;
+        store::write_store_file(&sp, &sf)?;
+        eprintln!("\n=== FIRST RUN / ПЕРВЫЙ ЗАПУСК: PANEL_PASSWORD={pw} ===\n");
+    }
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     eprintln!("angry-box v2: слушаю http://{addr}  (store: {})", sp.display());
-    axum::serve(listener, web::router(web::AppState { store_path: sp })).await?;
+    axum::serve(
+        listener,
+        web::router(web::AppState {
+            store_path: sp,
+            sessions: Arc::new(Mutex::new(HashSet::new())),
+            write_lock: Arc::new(Mutex::new(())),
+        }),
+    )
+    .await?;
     Ok(())
 }
 

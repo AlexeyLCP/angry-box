@@ -21,6 +21,10 @@ async-trait = "0.1"
 sha2 = "0.10"
 base64 = "0.22"
 
+bcrypt = "0.15"
+axum-extra = { version = "0.10", features = ["cookie"] }
+form_urlencoded = "1.2"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

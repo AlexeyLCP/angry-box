@@ -46,6 +46,19 @@ pub fn wg_preshared_key() -> String {
     B64_STD.encode(b)
 }
 
+/// Per-user AWG пара в base64 StdEncoding (Go: GenerateWireGuardKeypair —
+/// именно Std, в отличие от транзитных ключей generateWGKeypair = RawURL).
+pub fn wg_keypair_std() -> (String, String) {
+    let mut priv_b = [0u8; 32];
+    OsRng.fill_bytes(&mut priv_b);
+    priv_b[0] &= 248;
+    priv_b[31] &= 127;
+    priv_b[31] |= 64;
+    let secret = StaticSecret::from(priv_b);
+    let pub_b = PublicKey::from(&secret);
+    (B64_STD.encode(priv_b), B64_STD.encode(pub_b.as_bytes()))
+}
+
 /// UUIDv4 (36 символов) без uuid-крейта — Go: GenerateUUID.
 pub fn uuid4() -> String {
     let mut b = [0u8; 16];
