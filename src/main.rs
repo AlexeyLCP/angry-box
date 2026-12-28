@@ -6,6 +6,8 @@
 
 mod applier;
 mod awg;
+mod caddy;
+mod chains;
 mod crypto;
 mod foreign;
 mod i18n;
@@ -13,6 +15,7 @@ mod inspect;
 mod install;
 mod model;
 mod presets;
+mod relay;
 mod singbox;
 mod ssh;
 mod store;
@@ -30,6 +33,9 @@ angry-box v2 (Rust)
 USAGE:
     angry-box serve [--file PATH] [--addr ADDR]   панель (Axum + HTMX), дефолт 127.0.0.1:8080
     angry-box store info [--file PATH]            краткая сводка по store.json
+    angry-box subs push --addr A --user U --key K [--sudo] [--file PATH]
+                                                  пуш подписок всех юзеров на ноду
+                                                  (caddy раздаёт /sub/<token>)
     angry-box ssh probe --addr A --user U --key K [--file PATH]
                                                   SSH-проверка: TOFU ключа хоста + uname
     angry-box ssh inspect --addr A --user U --key K [--sudo] [--file PATH]
@@ -38,6 +44,10 @@ USAGE:
     angry-box ssh adopt-panel --addr A --user U --key K [--node ID] [--sudo] [--file PATH]
                                                   adopted: скачает БД 3x-ui/lucx-ui и
                                                   импортирует инбаунды/клиентов/правила
+    angry-box ssh install-caddy --addr A --user U --key K --domain D [--sudo] [--file PATH]
+                                                  «спинной мозг» ноды: caddy + юнит +
+                                                  Caddyfile (подписки /sub + реле
+                                                  панели); требует свободные 80/443
     angry-box ssh apply --addr A --user U --key K --config F [--sudo] [--file PATH]
                                                   деплой sing-box конфига: backup →
                                                   upload → check → restart → probe,
@@ -61,10 +71,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("info") => store_info(&args),
             _ => usage(),
         },
+        "subs" => match args.get(1).map(String::as_str) {
+            Some("push") => subs_push(&args).await,
+            _ => usage(),
+        },
         "ssh" => match args.get(1).map(String::as_str) {
             Some("probe") => ssh_probe(&args).await,
             Some("inspect") => ssh_inspect(&args).await,
             Some("adopt-panel") => ssh_adopt_panel(&args).await,
+            Some("install-caddy") => ssh_install_caddy(&args).await,
             Some("apply") => ssh_apply(&args).await,
             Some("replace-panel") => ssh_replace_panel(&args).await,
             _ => usage(),
@@ -120,12 +135,15 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     eprintln!("angry-box v2: слушаю http://{addr}  (store: {})", sp.display());
+    // Реле панели (ssh -R через ноды с caddy + opt-in) живут вместе с панелью.
+    relay::start_all_relays(&sp, &addr);
     axum::serve(
         listener,
         web::router(web::AppState {
-            store_path: sp,
+            store_path: sp.clone(),
             sessions: Arc::new(Mutex::new(HashSet::new())),
             write_lock: Arc::new(Mutex::new(())),
+            listen_addr: addr.clone(),
         }),
     )
     .await?;
@@ -455,6 +473,159 @@ async fn ssh_replace_panel(args: &[String]) -> Result<(), Box<dyn std::error::Er
             Err(e.into())
         }
     }
+}
+
+/// subs push: пуш подписок всех юзеров на одну ноду (caddy раздаёт
+/// /sub/<token> из /opt/angry-box/sub). Чистая wiring-функция шага 9.
+async fn subs_push(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = flag(args, "--addr").unwrap_or_default();
+    let user = flag(args, "--user").unwrap_or_else(|| "root".into());
+    let key = flag(args, "--key").unwrap_or_default();
+    let sudo = args.iter().any(|a| a == "--sudo");
+    if addr.is_empty() || key.is_empty() {
+        usage();
+    }
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    let sf = Arc::new(Mutex::new(match store::read_store_typed(&sp) {
+        Ok((sf, _)) => sf,
+        Err(_) => model::StoreFile::new(),
+    }));
+    let cred = ssh::resolve_credential(
+        &key,
+        &sf.lock()
+            .unwrap()
+            .settings
+            .as_ref()
+            .map(|s| s.ssh_keys.clone())
+            .unwrap_or_default(),
+    )?;
+    let mut client = ssh::SshClient::connect(
+        &addr,
+        &user,
+        &cred,
+        Box::new(ssh::StoreGate { store: sf.clone() }),
+    )
+    .await?;
+    let written = subs::push_node_subscriptions(&mut client, &sf.lock().unwrap(), sudo).await;
+    client.close().await;
+    let written = written?;
+    println!(
+        "подписки записаны на {addr}: {written} файлов в {} (caddy раздаёт /sub/<token>)",
+        caddy::SUB_DIR
+    );
+    Ok(())
+}
+
+/// ssh install-caddy: «спинной мозг» ноды — официальный caddy + systemd юнит
+/// + Caddyfile (статика подписок + реле панели). После установки метит
+/// знания: tls_domain + utilities[caddy] в NodeInfo (создаётся при отсутствии).
+async fn ssh_install_caddy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = flag(args, "--addr").unwrap_or_default();
+    let user = flag(args, "--user").unwrap_or_else(|| "root".into());
+    let key = flag(args, "--key").unwrap_or_default();
+    let domain = flag(args, "--domain").unwrap_or_default();
+    let sudo = args.iter().any(|a| a == "--sudo");
+    if addr.is_empty() || key.is_empty() || domain.is_empty() {
+        usage();
+    }
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    let sf = Arc::new(Mutex::new(match store::read_store_typed(&sp) {
+        Ok((sf, _)) => sf,
+        Err(_) => model::StoreFile::new(),
+    }));
+
+    let cred = ssh::resolve_credential(
+        &key,
+        &sf.lock()
+            .unwrap()
+            .settings
+            .as_ref()
+            .map(|s| s.ssh_keys.clone())
+            .unwrap_or_default(),
+    )?;
+    let mut client = ssh::SshClient::connect(
+        &addr,
+        &user,
+        &cred,
+        Box::new(ssh::StoreGate { store: sf.clone() }),
+    )
+    .await?;
+    // Порт-конфликт-чек по знаниям (нет NodeInfo → нода считается свежей).
+    let (node, revision) = {
+        let sf = sf.lock().unwrap();
+        let node = sf
+            .node_infos
+            .iter()
+            .find(|n| n.host.addr == addr || n.host.id == addr)
+            .cloned()
+            .unwrap_or_default();
+        (node, sf.revision)
+    };
+    let result = caddy::install_caddy(&mut client, sudo, &node, &domain, revision).await;
+    client.close().await;
+    let report = result?;
+
+    // Знания: tls_domain + caddy installed (NodeInfo создаётся при отсутствии).
+    {
+        let mut sf = sf.lock().unwrap();
+        let now = ssh::now_rfc3339();
+        let existing = sf
+            .node_infos
+            .iter_mut()
+            .find(|n| n.host.addr == addr || n.host.id == addr);
+        match existing {
+            Some(n) => {
+                n.tls_domain = Some(domain.clone());
+                match crate::model::find_utility_mut(&mut n.utilities, crate::model::UTILITY_CADDY) {
+                    Some(u) => {
+                        u.installed = true;
+                        u.version = Some(caddy::CADDY_VERSION.to_string());
+                        u.installed_at = Some(now.clone());
+                        u.revision = revision;
+                        u.status = Some("ok".into());
+                    }
+                    None => n.utilities.0.push(crate::model::UtilityState {
+                        name: crate::model::UTILITY_CADDY.into(),
+                        installed: true,
+                        version: Some(caddy::CADDY_VERSION.to_string()),
+                        installed_at: Some(now.clone()),
+                        revision,
+                        status: Some("ok".into()),
+                    }),
+                }
+            }
+            None => sf.node_infos.0.push(model::NodeInfo {
+                host: model::Host {
+                    id: addr.clone(),
+                    addr: addr.clone(),
+                    user: user.clone(),
+                    key_path: key.clone(),
+                },
+                tls_domain: Some(domain.clone()),
+                utilities: crate::model::List(vec![crate::model::UtilityState {
+                    name: crate::model::UTILITY_CADDY.into(),
+                    installed: true,
+                    version: Some(caddy::CADDY_VERSION.to_string()),
+                    installed_at: Some(now),
+                    revision,
+                    status: Some("ok".into()),
+                }]),
+                ..Default::default()
+            }),
+        }
+        store::write_store_file(&sp, &sf)?;
+    }
+    for line in &report {
+        println!("  • {line}");
+    }
+    println!(
+        "caddy готов. Реле панели: тумблер в UI на карточке ноды (панель должна работать с --addr)."
+    );
+    Ok(())
 }
 
 /// ssh probe: dial + TOFU + uname. Живая проверка шага 3 (руками на стенде).

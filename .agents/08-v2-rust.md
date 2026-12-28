@@ -122,8 +122,21 @@ Naive+Mieru.
    заголовки; UA-нотация формата; статусы disabled/expired/limited → 404;
    lazy-минтинг токена + штамп first_use при первом fetch. UI: страница
    /ui/subs + публичный /sub/{token}. Пуш на ноды (caddy /opt/angry-box/sub,
-   clean-slate) — push_node_subscriptions (CLI wiring — шаг 10).
-10. Установка на сервер: bot / panel (headless + relay).
+   clean-slate) — push_node_subscriptions; CLI: `subs push` (шаг 10).
+10. [x] Установка на сервер: «панель» (headless + relay) — `src/caddy.rs` +
+   `src/relay.rs` + тумблер в UI. Официальный caddy 2.11.9 (sha512-пины из
+   caddyserver/caddy checksums, env ANGRY_CADDY_URL), юнит ab-caddy (Go-
+   вербат), Caddyfile: auto_https (ACME самим caddy), статика /sub/<token>
+   с Go-переговором (query+UA, raw fix: Go-вербат .raw вместо .txt),
+   panel.<tls_domain> → 127.0.0.1:8900, дефолт 404. relay: russh
+   tcpip_forward + forwarded-tcpip пайп (ssh.rs), цикл реле с backoff 5s→2m
+   и свежим стором на попытку, реестр AbortHandle, start_all_relays на
+   serve-старте. UI: карточка ноды — «Реле панели» + тумблер (без caddy —
+   громкий отказ). CLI: `ssh install-caddy --domain D` (знания: tls_domain +
+   utility caddy). shortcut: без layer4-SNI/ремапа портов (caddy только на
+   ноды со свободными 80/443), без fakesite (404), без ручного acme
+   (auto_https). Режим «бот» — с шагом 11; self-install (systemd unit
+   самой панели + release-ассеты) — с релизом.
 11. Телеграм-бот (teloxide; эталон internal/bot).
 
 ## Во время перехода

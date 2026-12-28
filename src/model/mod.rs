@@ -58,7 +58,7 @@ pub use panel::{
 };
 #[allow(unused_imports)]
 pub use utility::{
-    all_utilities, find_utility, UtilityState, UTILITY_ACME, UTILITY_CADDY,
+    all_utilities, find_utility, find_utility_mut, UtilityState, UTILITY_ACME, UTILITY_CADDY,
     UTILITY_FAKESITE, UTILITY_SUB,
 };
 

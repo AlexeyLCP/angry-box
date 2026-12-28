@@ -40,6 +40,14 @@ pub fn find_utility<'a>(list: &'a [UtilityState], name: &str) -> Option<&'a Util
     list.iter().find(|u| u.name == name)
 }
 
+/// Мутабельный вариант (маркировка установки утилиты оркестратором).
+pub fn find_utility_mut<'a>(
+    list: &'a mut [UtilityState],
+    name: &str,
+) -> Option<&'a mut UtilityState> {
+    list.iter_mut().find(|u| u.name == name)
+}
+
 impl crate::model::NodeInfo {
     pub fn utility_installed(&self, name: &str) -> bool {
         find_utility(&self.utilities, name).is_some_and(|u| u.installed)

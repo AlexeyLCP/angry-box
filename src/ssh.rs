@@ -8,8 +8,8 @@
 //!
 //! TOFU-решение — чистая функция над StoreFile (проверяется тестами), сеть —
 //! russh. Заморожено для этого шага (roadmap №3): connection pool + Ping
-//! (v2 пока диалит свежим коннектом на операцию), RemoteForward (придёт с
-//! panel-relay, шаг 9), InstallPublicKey/GenerateSSHKeypair (придут с
+//! (v2 пока диалит свежим коннектом на операцию), RemoteForward — есть
+//! (реле панели, src/relay.rs), InstallPublicKey/GenerateSSHKeypair (придут с
 //! capture/takeover). shortcut: live-dial не покрыт автотестом — проверить
 //! на стенде через `angry-box ssh probe`.
 
@@ -237,6 +237,9 @@ struct GateHandler {
     addr: String,
     gate: Box<dyn HostKeyGate>,
     rejection: Arc<Mutex<Option<HostKeyError>>>,
+    /// Локальная цель (host:port) для forwarded-tcpip каналов реле панели
+    /// (None = реле не запрошено, входящие forwarded-каналы закрываются).
+    relay_target: Option<String>,
 }
 
 #[async_trait]
@@ -255,6 +258,36 @@ impl client::Handler for GateHandler {
                 Ok(false)
             }
         }
+    }
+
+    /// Входящее соединение удалённого форварда (ssh -R): сервер открыл канал
+    /// forwarded-tcpip — пайпим его в локальную цель (Go: RemoteForward).
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        _connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let Some(target) = self.relay_target.clone() else {
+            return Err(russh::Error::ChannelOpenFailure(
+                russh::ChannelOpenFailure::UnknownChannelType,
+            ));
+        };
+        let stream = tokio::net::TcpStream::connect(&target).await.map_err(|e| {
+            eprintln!("relay: local connect {target}: {e}");
+            russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::UnknownChannelType)
+        })?;
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut chan = channel.into_stream();
+            let mut stream = stream;
+            let _ = tokio::io::copy_bidirectional(&mut chan, &mut stream).await;
+            let _ = stream.shutdown().await;
+        });
+        Ok(())
     }
 }
 
@@ -285,9 +318,32 @@ impl SshClient {
         cred: &Credential,
         gate: Box<dyn HostKeyGate>,
     ) -> Result<SshClient, SshError> {
+        Self::connect_full(addr, user, cred, gate, None, Some(Duration::from_secs(600))).await
+    }
+
+    /// Реле-коннект: без inactivity-таймаута (туннель обязан переживать простой)
+    /// и с локальной целью для forwarded-tcpip каналов.
+    pub async fn connect_relay(
+        addr: &str,
+        user: &str,
+        cred: &Credential,
+        gate: Box<dyn HostKeyGate>,
+        relay_target: String,
+    ) -> Result<SshClient, SshError> {
+        Self::connect_full(addr, user, cred, gate, Some(relay_target), None).await
+    }
+
+    async fn connect_full(
+        addr: &str,
+        user: &str,
+        cred: &Credential,
+        gate: Box<dyn HostKeyGate>,
+        relay_target: Option<String>,
+        inactivity: Option<Duration>,
+    ) -> Result<SshClient, SshError> {
         let (host, port) = normalize_addr(addr);
         let config = Arc::new(client::Config {
-            inactivity_timeout: Some(Duration::from_secs(600)),
+            inactivity_timeout: inactivity,
             ..Default::default()
         });
         let rejection: Arc<Mutex<Option<HostKeyError>>> = Arc::new(Mutex::new(None));
@@ -295,6 +351,7 @@ impl SshClient {
             addr: addr.to_string(),
             gate,
             rejection: rejection.clone(),
+            relay_target,
         };
 
         let mut handle = tokio::time::timeout(
@@ -431,6 +488,20 @@ impl SshClient {
         }
         base64_decode_tolerant(&out.stdout)
             .map_err(|e| SshError::Key(format!("download {remote_path}: decode: {e}")))
+    }
+
+    /// ssh -R: сервер слушает bind_addr:port; входящие соединения приходят
+    /// каналами forwarded-tcpip в server_channel_open_forwarded_tcpip и
+    /// пайпятся на локальную цель из connect_relay (Go: RemoteForward).
+    /// Блокирует до ответа сервера на запрос форварда (отказ = Err).
+    pub async fn relay_forward(&mut self, bind_addr: &str, port: u16) -> Result<(), SshError> {
+        self.handle.tcpip_forward(bind_addr, port as u32).await?;
+        Ok(())
+    }
+
+    /// Транспорт жив? (russh закрывает соединение молча — реле поллит это.)
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
     }
 
     pub async fn close(&mut self) {

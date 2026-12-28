@@ -37,6 +37,8 @@ pub struct AppState {
     pub store_path: PathBuf,
     pub sessions: Arc<Mutex<HashSet<String>>>,
     pub write_lock: Arc<Mutex<()>>,
+    /// Listen-адрес панели — реле мостит нодовый 127.0.0.1:8900 сюда.
+    pub listen_addr: String,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -46,6 +48,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/logout", get(logout))
         .route("/ui/nodes", get(nodes_page))
         .route("/ui/nodes/{id}", get(node_detail).post(node_replace))
+        .route("/ui/nodes/{id}/relay", axum::routing::post(node_relay))
         .route("/ui/users", get(users_page).post(user_add))
         .route("/ui/users/{id}/links", get(user_links))
         .route("/ui/subs", get(subs_page))
@@ -309,6 +312,36 @@ async fn node_detail(
                         )
                     })
                     .collect();
+                // Реле панели: требует caddy (Go: "Install caddy before
+                // enabling the panel relay"), тумблер на карточке.
+                let relay_html = if n.utility_installed(crate::model::UTILITY_CADDY) {
+                    let badge = if n.panel_relay {
+                        format!("<span class=\"badge badge-success\">{}</span>", t(lang, "nodes.relay_on"))
+                    } else {
+                        format!("<span class=\"badge badge-ghost\">{}</span>", t(lang, "nodes.relay_off"))
+                    };
+                    let hint = if n.panel_relay {
+                        match n.tls_domain.as_deref() {
+                            Some(d) if !d.is_empty() => format!(" → https://panel.{d}"),
+                            _ => String::new(),
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let btn = if n.panel_relay {
+                        t(lang, "nodes.relay_off_btn")
+                    } else {
+                        t(lang, "nodes.relay_on_btn")
+                    };
+                    format!(
+                        "{badge}\
+<form method=\"post\" action=\"/ui/nodes/{}/relay\" class=\"m-0\">\
+<button class=\"btn btn-sm\">{btn}</button></form>{hint}",
+                        n.host.id,
+                    )
+                } else {
+                    format!("<span class=\"text-sm opacity-60\">{}</span>", t(lang, "nodes.relay_needs_caddy"))
+                };
                 format!(
                     "<h1 class=\"text-2xl mb-2\">{}: {}</h1>\
 <p class=\"mb-4 opacity-70\">{} · {}</p>\
@@ -319,7 +352,9 @@ async fn node_detail(
 <p class=\"text-sm opacity-70 mb-2\">{}</p>\
 <form method=\"post\" action=\"/ui/nodes/{}/replace\">\
 <button class=\"btn btn-warning\">{} sing-box</button>\
-</form></div>",
+</form></div>\
+<div class=\"card bg-base-200 p-4 mt-6\">\
+<h2 class=\"text-lg mb-2\">{}</h2>{relay_html}</div>",
                     t(lang, "nodes.detail"),
                     n.host.id,
                     n.host.addr,
@@ -331,6 +366,7 @@ async fn node_detail(
                     t(lang, "nodes.replace_hint"),
                     n.host.id,
                     t(lang, "nodes.replace_btn"),
+                    t(lang, "nodes.relay_title"),
                 )
             }
         };
@@ -420,6 +456,48 @@ async fn node_replace(
         ),
     };
     Html(layout(lang, &t(lang, "nodes.replace_title"), "nodes", &body)).into_response()
+}
+
+/// Тумблер реле панели (Go: handlers_relay): включение требует caddy
+/// (громкий отказ без него), старт/стоп задачи relay::start/stop_relay.
+async fn node_relay(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let mut sf = load_store(&st);
+    let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    // Скоуп мутации: займы сторa не переживают save_store.
+    let new_state: Option<bool> = 'scope: {
+        let Some(n) = sf.node_infos.iter_mut().find(|n| n.host.id == id) else {
+            break 'scope None;
+        };
+        if !n.panel_relay && !n.utility_installed(crate::model::UTILITY_CADDY) {
+            let body = format!(
+                "<div class=\"alert alert-error\">{}</div><a class=\"btn\" href=\"/ui/nodes/{id}\">← {}</a>",
+                t(lang, "nodes.relay_needs_caddy"),
+                t(lang, "nodes.detail"),
+            );
+            return Html(layout(lang, &t(lang, "nodes.detail"), "nodes", &body)).into_response();
+        }
+        n.panel_relay = !n.panel_relay;
+        break 'scope Some(n.panel_relay);
+    };
+    match new_state {
+        None => Html(format!("<h1>node {id}: not found</h1>")).into_response(),
+        Some(on) => {
+            let _ = save_store(&st, &sf);
+            if on {
+                crate::relay::start_relay(&id, st.store_path.clone(), &st.listen_addr);
+            } else {
+                crate::relay::stop_relay(&id);
+            }
+            Redirect::to(&format!("/ui/nodes/{id}")).into_response()
+        }
+    }
 }
 
 async fn users_page(State(st): State<AppState>, jar: CookieJar) -> Response {    authed(&st, &jar, Html({

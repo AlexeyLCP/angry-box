@@ -662,9 +662,10 @@ pub async fn push_node_subscriptions<P: crate::ssh::Prober + Send>(
     sf: &StoreFile,
     use_sudo: bool,
 ) -> Result<usize, crate::ssh::SshError> {
-    const SUB_DIR: &str = "/opt/angry-box/sub";
+    // Каталог статики подписок — единый с caddy-конфигом (Caddyfile root).
+    let sub_dir = crate::caddy::SUB_DIR;
     let clean = format!(
-        "mkdir -p {SUB_DIR} && find {SUB_DIR} -type f \\( -name '*.txt' -o -name '*.b64' -o -name '*.clash.yaml' -o -name '*.vpn' -o -name '*.html' \\) -delete 2>/dev/null || true"
+        "mkdir -p {sub_dir} && find {sub_dir} -type f \\( -name '*.raw' -o -name '*.b64' -o -name '*.clash.yaml' -o -name '*.vpn' -o -name '*.html' \\) -delete 2>/dev/null || true"
     );
     p.probe(&crate::inspect::priv_cmd(use_sudo, &clean), std::time::Duration::from_secs(30)).await?;
 
@@ -684,7 +685,8 @@ pub async fn push_node_subscriptions<P: crate::ssh::Prober + Send>(
         let blobs = render_blobs(u, &links);
         let token = s(&u.subscription_token);
         for (ext, body) in [
-            ("txt", &blobs.raw),
+            // Расширения — Go-вербат (subpush.go): caddy rewrite @raw → {path}.raw.
+        ("raw", &blobs.raw),
             ("b64", &blobs.b64),
             ("clash.yaml", &blobs.clash),
             ("vpn", &blobs.vpn),
@@ -693,7 +695,7 @@ pub async fn push_node_subscriptions<P: crate::ssh::Prober + Send>(
             if body.is_empty() {
                 continue;
             }
-            let path = format!("{SUB_DIR}/{token}.{ext}");
+            let path = format!("{sub_dir}/{token}.{ext}");
             p.upload(body, &path, 0o644).await?;
             written += 1;
         }
