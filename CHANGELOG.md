@@ -4,6 +4,103 @@ All notable changes to Angry-box are documented here. Versions follow a light
 semver: patch (0.x.Y) for fixes/hardening within the v0.2 product focus, minor
 (0.Y.0) for new protocols/features. The format is based on Keep a Changelog.
 
+## [v0.11.0] — 2026-12-28
+
+### ⚙️ v2: roadmap закрыт — цепи, панель на сервере, телеграм-бот
+
+Все 11 шагов порта v2 выполнены: от стора до бота. v2 — единый «швейцарский
+нож»: панель (Axum+HTMX) + телеграм-бот + подписки, один бинарник. На сервере
+следов оркестратора нет — приложение подключается по SSH и настраивает ноды
+конфигами.
+
+**Что изменилось**
+
+- **Генерация цепей замкнута (шаг 6):** Reality/XHTTP-транспорт между нодами
+  (pub из transit-приватника с клампом), AWG-транспорт как `endpoints[]` в
+  обе стороны (amnezia на межузловом намеренно выключена, AllowedIPs
+  0.0.0.0/0 для ответов, фикс. source-port для NAT), buildUserInboundMulti
+  (shared UUID + dedupe per-user), fallback-группы для multi-target, плоский
+  список инбаундов/аутбаундов для UI (философия п.7). Hysteria2 → громкий
+  отказ.
+- **Web UI + подписки (шаги 8-9):** auth (bcrypt, первый пароль печатается
+  один раз), дашборд/ноды/клиенты; per-user подписки в 5 форматах
+  (raw/b64/clash/singbox/vpn/html) с UA-нотацией и Subscription-Userinfo,
+  публичный `/sub/{token}`, пуш статики на ноды (`subs push`, clean-slate).
+- **Сторонние панели — граждане первого класса (шаг 5-6):** импорт 3x-ui/
+  lucx-ui из SQLite, кнопка «Заменить» (импорт настроек → стоп панели → наш
+  sing-box с sha256-пинами → rollback с восстановлением панели на фейле);
+  пресеты амнезии — портированный генератор phenomenonRT (bit-совместимый
+  PRNG, golden с mimicry.py).
+- **Установка на сервер — режим «панель» (шаг 10):** caddy «спинной мозг»
+  ноды (официальный 2.11.9, sha512-пины, юнит ab-caddy, Caddyfile: auto_https,
+  статика /sub, реле панели); реле через `ssh -R` — панель за NAT доступна с
+  https://panel.<tls_domain>; тумблер «Реле панели» в UI; CLI
+  `ssh install-caddy`.
+- **Телеграм-бот (шаг 11):** привязка клиентов (`/link` → `/start <код>`,
+  TTL 10 мин, лимитер брутфорса), /status, /config, отчёты админа
+  (/nodes//users//online), notify-цикл раз в час — дедлайны
+  start_on_first_use и предупреждения об истечении за 72ч.
+- **115 Rust-тестов** зелёные; store байт-совместим с Go (ABENC1), golden-
+  векторы зашиты. TUIC/Hysteria2 заморожены, прод GCP не тронут, Go-дерево в
+  этом релизе не менялось.
+
+**Честно о границе:** live-проверок на реальном сервере ещё не проводилось
+(шаблон стенда — n1). Рустовый бинарник в артефакты релиза не входит:
+сборка v2 для эксплуатации — после живого прогона probe/inspect/apply/
+replace-panel. Чек-лист стенда — `.agents/08-v2-rust.md`.
+
+⚠️ Осторожно при эксплуатации!
+
+---
+
+### ⚙️ v2: roadmap complete — chains, panel-on-server, Telegram bot
+
+All 11 steps of the v2 port are done, store to bot. v2 is the single Swiss
+knife: panel (Axum+HTMX) + Telegram bot + subscriptions in one binary. No
+orchestrator traces on nodes — the app connects over SSH and configures
+servers with plain configs.
+
+**What changed**
+
+- **Chain generation complete (step 6):** Reality/XHTTP inter-node transport
+  (pub derived from transit private key with clamping), AWG transport as
+  `endpoints[]` in both directions (amnezia intentionally off inter-node,
+  AllowedIPs 0.0.0.0/0 for responses, fixed source-port for NAT),
+  buildUserInboundMulti (shared UUID + per-user dedupe), fallback groups for
+  multi-target, flat inbound/outbound view for the UI (philosophy п.7).
+  Hysteria2 → loud refusal.
+- **Web UI + subscriptions (steps 8-9):** auth (bcrypt, first password printed
+  once), dashboard/nodes/clients; per-user subscriptions in 5 formats
+  (raw/b64/clash/singbox/vpn/html) with UA negotiation and
+  Subscription-Userinfo, public `/sub/{token}`, node static push (`subs push`,
+  clean-slate).
+- **Foreign panels are first-class citizens (steps 5-6):** 3x-ui/lucx-ui
+  import from SQLite, the "Replace" button (import settings → stop panel →
+  our sing-box with sha256 pins → rollback restores the panel on failure);
+  AWG presets — ported phenomenonRT generator (bit-compatible PRNG, golden
+  against mimicry.py).
+- **Server install — "panel" mode (step 10):** node spinal-cord caddy
+  (official 2.11.9, sha512 pins, ab-caddy unit, Caddyfile: auto_https, /sub
+  statics, panel relay); relay via `ssh -R` — a NATed panel is reachable at
+  https://panel.<tls_domain>; "Panel relay" toggle in the UI; CLI
+  `ssh install-caddy`.
+- **Telegram bot (step 11):** client binding (`/link` → `/start <code>`,
+  10-min TTL, brute-force limiter), /status, /config, admin reports
+  (/nodes//users//online), hourly notify loop — start_on_first_use deadlines
+  and 72h expiry warnings.
+- **115 Rust tests** green; store byte-compatible with Go (ABENC1), golden
+  vectors baked in. TUIC/Hysteria2 frozen, prod GCP untouched, the Go tree is
+  unchanged in this release.
+
+**Honest boundary:** no live checks against a real server yet (test stand —
+n1). The Rust binary is not shipped as a release artifact: the operational v2
+build comes after a live probe/inspect/apply/replace-panel run. Stand
+checklist — `.agents/08-v2-rust.md`.
+
+⚠️ Use with care!
+
+---
+
 ## [v0.10.0] — 2026-12-28
 
 ### 🦀 Начало v2: переписывание на Rust
