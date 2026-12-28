@@ -94,20 +94,16 @@ Naive+Mieru.
    rollback → фейл = панель восстановлена (enable+start). CLI:
    `ssh replace-panel`; UI: кнопка «Заменить» на карточке ноды.
    Правило #6: отчёт обо всём пропущенном.
-6. [~] Генерация конфигов sing-box/AWG — СРЕЗЫ 1-3 ГОТОВЫ (`src/crypto.rs`,
-   `src/awg.rs`, `src/singbox.rs`): cryptogen (golden), AWG-конфы (golden),
-   sing-box JSON standalone + клиентские URI, СРЕЗ 3: per-client users[]
-   (vless shared+per-user dedupe, naive/mieru/trusttunnel creds), AWG
-   TUN-overlay (tun-in/mixed/auto_route/exit-interfaces/fallback/forward,
-   sniff+hijack-dns), RoutingPlan routing/DNS (rule_set .srs URLs),
-   node-level mtproxy ("ee"+hex+hex), generate_merged_node. ПРЕСЕТЫ:
-   phenomenonRT генератор портирован (`src/presets.rs`, golden с
-   mimicry.py — bit-совместимый PRNG xmur3+mulberry32, профили bedrock/java,
-   режимы fast/balanced/stealth, RakNet I1-I5, HPK/CPA/RT/таймеры, checks);
-   закон п.8: phenomenonRT > lucx-ui > pumbax — статические каталоги
-   lucx-ui/pumbax добавить в тот же реестр. Осталось: chains/roles
-   (transit-аутбаунды merged для цепей), AWG3Mode userspace endpoint,
-   XHTTP transport, полный каталог пресетов lucx-ui/pumbax.
+6. [x] Генерация конфигов — ПОЛНЫЙ КОНТУР: срезы 1-3 (crypto/AWG-конфы/sing-box
+   JSON/per-client/TUN-overlay/routing/URI) + СРЕЗ 4: chains/roles
+   (`src/chains.rs`): buildTransportIn/Outbound (Reality), XHTTP outbound
+   (дефолтный пресет), AWG-транспорт (endpoints, amnezia выключена,
+   AllowedIPs 0.0.0.0/0 для RESPONSE, явный peer-адрес, фикс. source port),
+   buildUserInboundMulti (shared UUID первым), render_chain_node (линейные
+   цепи, multi-target fallback-группы), transportOutTag/safeSNILabel,
+   Hysteria2 → громкий отказ. chain_topology — плоский список в/аут (п.7).
+   Осталось (не блокирует): AWG3Mode userspace endpoint, полный XHTTP-
+   пресет, каталоги lucx-ui/pumbax пресетов.
 7. [x] Applier: push + rollback (правило #7) → `src/applier.rs`
    (эталон: applier_push.go). Последовательность: backup(cp, сохраняется) →
    upload (sudo=tmp+cp) → sing-box check (оба потока) → rollback на фейле →

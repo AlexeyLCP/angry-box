@@ -39,6 +39,24 @@ pub fn wg_public(priv_b64: &str) -> Result<String, String> {
     Ok(B64_URL.encode(PublicKey::from(&secret).as_bytes()))
 }
 
+/// Reality pub из приватного С клампом (Go: publicKeyB64 — clamp перед
+/// derive, чтобы hand-pasted неклампнутый ключ дал тот же pub, что xray).
+pub fn reality_public(priv_b64: &str) -> Result<String, String> {
+    let bytes = B64_URL
+        .decode(priv_b64)
+        .map_err(|e| format!("chain: decode private key: {e}"))?;
+    if bytes.len() != 32 {
+        return Err(format!("chain: bad private key length {}", bytes.len()));
+    }
+    let mut priv_arr = [0u8; 32];
+    priv_arr.copy_from_slice(&bytes);
+    priv_arr[0] &= 248;
+    priv_arr[31] &= 127;
+    priv_arr[31] |= 64;
+    let secret = StaticSecret::from(priv_arr);
+    Ok(B64_URL.encode(PublicKey::from(&secret).as_bytes()))
+}
+
 /// Preshared: base64 std 32 байт (Go: GenerateWGPresharedKey).
 pub fn wg_preshared_key() -> String {
     let mut b = [0u8; 32];
