@@ -4,6 +4,7 @@
 //! их конфигами; на сервере нет следов оркестратора. Адресная книга локально,
 //! знания о сервере обновляются при каждом подключении (inspect-on-connect).
 
+mod applier;
 mod awg;
 mod crypto;
 mod foreign;
@@ -31,6 +32,10 @@ USAGE:
     angry-box ssh adopt-panel --addr A --user U --key K [--node ID] [--sudo] [--file PATH]
                                                   adopted: скачает БД 3x-ui/lucx-ui и
                                                   импортирует инбаунды/клиентов/правила
+    angry-box ssh apply --addr A --user U --key K --config F [--sudo] [--file PATH]
+                                                  деплой sing-box конфига: backup →
+                                                  upload → check → restart → probe,
+                                                  rollback на любом фейле (правило #7)
 ";
 
 #[tokio::main]
@@ -49,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("probe") => ssh_probe(&args).await,
             Some("inspect") => ssh_inspect(&args).await,
             Some("adopt-panel") => ssh_adopt_panel(&args).await,
+            Some("apply") => ssh_apply(&args).await,
             _ => usage(),
         },
         "-h" | "--help" | "help" => {
@@ -296,6 +302,56 @@ async fn ssh_adopt_panel(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     );
     if ib == 0 && us == 0 && rr == 0 {
         eprintln!("нода \"{nid}\" не найдена в сторе — добавь ноду (UI/карточка) и повтори, юзеры и правила всё равно применены");
+    }
+    Ok(())
+}
+
+/// ssh apply: сгенерированный конфиг → полная деплой-последовательность
+/// (backup → upload → sing-box check → restart → probe; rollback на любом
+/// фейле — правило #7). Замыкает контур: inspect/import → singbox.rs → push.
+async fn ssh_apply(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = flag(args, "--addr").unwrap_or_default();
+    let user = flag(args, "--user").unwrap_or_else(|| "root".into());
+    let key = flag(args, "--key").unwrap_or_default();
+    let config_path = flag(args, "--config").unwrap_or_default();
+    let use_sudo = args.iter().any(|a| a == "--sudo");
+    if addr.is_empty() || key.is_empty() || config_path.is_empty() {
+        usage();
+    }
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    let sf = Arc::new(Mutex::new(match store::read_store_typed(&sp) {
+        Ok((sf, _)) => sf,
+        Err(_) => model::StoreFile::new(),
+    }));
+
+    let cfg_content = std::fs::read_to_string(&config_path)?;
+
+    let cred = ssh::resolve_credential(
+        &key,
+        &sf.lock()
+            .unwrap()
+            .settings
+            .as_ref()
+            .map(|s| s.ssh_keys.clone())
+            .unwrap_or_default(),
+    )?;
+    let mut client = ssh::SshClient::connect(
+        &addr,
+        &user,
+        &cred,
+        Box::new(ssh::StoreGate { store: sf.clone() }),
+    )
+    .await?;
+    let result = applier::push_config(&mut client, &cfg_content, use_sudo).await;
+    client.close().await;
+    match result {
+        Ok(msg) => println!("деплой: {msg}"),
+        Err(e) => {
+            eprintln!("деплой провален: {e}");
+            Err(e)?;
+        }
     }
     Ok(())
 }

@@ -497,6 +497,17 @@ pub trait Prober: Send {
         cmd: &str,
         timeout: Duration,
     ) -> Result<(String, String, i32), SshError>;
+
+    /// Запись файла через stdin cat (Go: UploadText). Дефолт — отказ (фейкам
+    /// без записи не нужно переопределять).
+    async fn upload(
+        &mut self,
+        _content: &str,
+        _remote_path: &str,
+        _mode: u32,
+    ) -> Result<(), SshError> {
+        Err(SshError::Ssh("upload not supported by this prober".into()))
+    }
 }
 
 #[async_trait]
@@ -508,6 +519,15 @@ impl Prober for SshClient {
     ) -> Result<(String, String, i32), SshError> {
         let o = self.run(cmd, timeout).await?;
         Ok((o.stdout, o.stderr, o.exit_code))
+    }
+
+    async fn upload(
+        &mut self,
+        content: &str,
+        remote_path: &str,
+        mode: u32,
+    ) -> Result<(), SshError> {
+        self.upload_text(content, remote_path, mode).await
     }
 }
 

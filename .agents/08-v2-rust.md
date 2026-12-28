@@ -93,7 +93,12 @@ Naive+Mieru.
    url.Values-сортировка реплицирована). СРЕЗ 3 (осталось): merged node config
    с roles/чинами (BuildRoutingSection/BuildDNSWithDetour, AWG TUN-overlay,
    userspace AWG3 endpoint, XHTTP transport, mieru/naive per-user users[]).
-7. Applier: push + rollback (правило #7) → `src/applier/` (эталон: applier_push.go).
+7. [x] Applier: push + rollback (правило #7) → `src/applier.rs`
+   (эталон: applier_push.go). Последовательность: backup(cp, сохраняется) →
+   upload (sudo=tmp+cp) → sing-box check (оба потока) → rollback на фейле →
+   restart → probe is-active×3 + journalctl → rollback → cleanup.
+   CLI: `ssh apply --config F`. shortcut: ensureCert/pushRuleSetAssets — не
+   нужны (cert в конфиге rcgen'ом; rule_set — срез 3); withHostLock — с UI.
 8. Web UI: dashboard, nodes, chains, users, subs, settings (+ карточки
    сторонних установок на странице ноды).
 9. Подписки per-user (выбор нод; форматы raw/b64/clash/singbox).
