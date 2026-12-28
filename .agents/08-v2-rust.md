@@ -100,8 +100,11 @@ Naive+Mieru.
    restart → probe is-active×3 + journalctl → rollback → cleanup.
    CLI: `ssh apply --config F`. shortcut: ensureCert/pushRuleSetAssets — не
    нужны (cert в конфиге rcgen'ом; rule_set — срез 3); withHostLock — с UI.
-8. Web UI: dashboard, nodes, chains, users, subs, settings (+ карточки
-   сторонних установок на странице ноды).
+8. [~] Web UI — СРЕЗ 1 ГОТОВ (`src/web.rs`, `src/i18n.rs`, `src/usersvc.rs`):
+   auth (bcrypt $2y$, first-run PANEL_PASSWORD), сессии, дашборд, ноды+карточка,
+   клиенты (add-форма, клиентские URI), i18n en/ru. HTMX + Tailwind/DaisyUI.
+   Осталось: страницы chains/settings, HTMX-фрагменты карточек, adopted-
+   карточки из inspect, подписки (шаг 9).
 9. Подписки per-user (выбор нод; форматы raw/b64/clash/singbox).
 10. Установка на сервер: bot / panel (headless + relay).
 11. Телеграм-бот (teloxide; эталон internal/bot).
