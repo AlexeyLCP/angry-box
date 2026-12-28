@@ -4,6 +4,44 @@ All notable changes to Angry-box are documented here. Versions follow a light
 semver: patch (0.x.Y) for fixes/hardening within the v0.2 product focus, minor
 (0.Y.0) for new protocols/features. The format is based on Keep a Changelog.
 
+## [v0.10.0] — 2026-12-28
+
+### 🦀 Начало v2: переписывание на Rust
+
+Панель v2 рождается в репо рядом с Go-оркестратором: то же хранилище, тот же SSH-TOFU, та же философия — но новый фундамент и новая роль приложения. v2 — «мозговой центр», который сам находит ноды, подтягивает чужие панели и конфигурирует сервера чистыми конфигами, не оставляя на них следов панели.
+
+**Что изменилось**
+
+- **Одно хранилище для двух миров:** Rust-крейт открывает существующие store.json (AES-256-GCM, magic ABENC1) байт-в-байт как Go — миграция не нужна; golden-вектор Go-шифра зашит тестом. Это сделало выбор «переписывать на месте» безопасным: прод-стор продолжают читать оба языка.
+- **SSH-слой с тем же TOFU:** первый ключ сохраняется неверифицированным и до подтверждения оператора соединение отказывается — автотраста нет и в v2; dial/exec/upload/download портированы на russh, упаковка и дедлайны Go-клиента сохранены (stderr в ошибках, cat-пайп вместо heredoc).
+- **Инспект при каждом подключении:** реестр детекторов описан данными (sing-box, AWG, xray, mtproxy, caddy/acme/sub, тулзы pumbax, панели x-ui) — новая тулза = одна запись таблицы, код не трогается. `ssh inspect` обновляет знания о ноде в сторе: приложение помнит, где что, но при коннекте переоткрывает сервер.
+- **Чужие панели становятся нашими:** импорт 3x-ui/lucx-ui — SQLite БД разбирается локально (слабая нода никогда не парсит); клиенты дедупятся (tg/email со слиянием ключ-стилей), Reality-ключи забираются, naive/mieru получают честные новые креды, маршруты конвертируются — всё пропущенное попадает в отчёт, молчаливых потерь нет.
+- **Генерация конфигов началась:** cryptogen (ключи байт-совместимы с Go — golden), AWG-конфы (сервер awg0/клиент/exit с Table=off и CPS-гейтами, golden с Go-рендера), sing-box JSON standalone (Reality/naive/mieru/trusttunnel/mtproxy + self-signed TLS через rcgen), клиентские URI (vless-reality/naive/mieru/trusttunnel/awg — формат url.Values с алфавитной сортировкой реплицирован).
+- **57 Rust-тестов** простым `cargo test`; TUIC/Hysteria2 остаются замороженными, прод-ноды GCP не трогаются. Go-дерево в этой сборке не менялось.
+
+**Обновление:** это маркерная сборка — Go-панель ведёт себя ровно как в v0.9.3, миграций нет. Rust-каркас пока только для разработки (`cargo test` в корне репо); функционал v2 включается постепенно по roadmap `.agents/08-v2-rust.md`.
+
+⚡️ Приятного использования!
+
+---
+
+### 🦀 v2 begins: the Rust rewrite
+
+The v2 panel starts life in the repo next to the Go orchestrator: same store, same SSH TOFU, same philosophy — new foundation, new role. v2 is the single "brain center" that discovers nodes, adopts foreign panels and configures servers with plain configs, leaving no panel traces on them.
+
+**What changed**
+
+- **One store, two worlds:** the Rust crate opens existing store.json (AES-256-GCM, ABENC1 magic) byte-compatible with Go — no migration; a Go-cipher golden vector is baked into tests. This is what made the "rewrite in place" choice safe: both languages read the production store.
+- **SSH layer with the same TOFU:** first-seen keys are stored untrusted and the connection is refused until the operator confirms — no auto-trust in v2 either; dial/exec/upload/download ported to russh with Go client semantics preserved (stderr in errors, cat-pipe instead of heredoc).
+- **Inspect on every connect:** the detector registry is data (sing-box, AWG, xray, mtproxy, caddy/acme/sub, pumbax tools, x-ui panels) — a new tool is one table row, no code changes. `ssh inspect` refreshes node knowledge in the store: the app remembers where things are, but re-discovers the server on connect.
+- **Foreign panels become ours:** 3x-ui/lucx-ui import — SQLite DB parsed locally (weak nodes never parse); clients dedupe (tg/email with key-style merge), Reality keys are taken over, naive/mieru get honest new credentials, routing converts — everything skipped lands in a report, no silent losses.
+- **Config generation begins:** cryptogen (byte-compatible keys — golden), AWG confs (server awg0/client/exit with Table=off and CPS gates, Go-render golden), sing-box JSON standalone (Reality/naive/mieru/trusttunnel/mtproxy + self-signed TLS via rcgen), client URIs (vless-reality/naive/mieru/trusttunnel/awg — url.Values format with alphabetical ordering replicated).
+- **57 Rust tests** via plain `cargo test`; TUIC/Hysteria2 stay frozen, prod GCP nodes untouched. The Go tree is unchanged in this release.
+
+**Upgrade:** this is a marker release — the Go panel behaves exactly as v0.9.3, no migrations. The Rust scaffold is dev-only (`cargo test` in the repo root); v2 features roll out per the roadmap in `.agents/08-v2-rust.md`.
+
+⚡️ Enjoy!
+
 ## [v0.9.3] — 2026-08-30
 
 ### 🛡️ Панель больше не отдаёт флот без пароля

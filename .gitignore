@@ -2,6 +2,8 @@
 .superpowers/
 .worktrees/
 .playwright-mcp/
+# Rust (v2 rewrite)
+/target/
 /angry-box
 /angry-box.exe
 /angry-box.toml

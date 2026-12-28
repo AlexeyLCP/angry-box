@@ -1,0 +1,106 @@
+# 08 — V2 rewrite (Rust)
+
+Статус: переписываем angry-box на Rust на месте. Go-дерево — эталон и прод;
+новые фичи в Go НЕ писать (только критические фиксы). Эта страница — закон v2;
+для нового кода перекрывает `01-purpose.md` §4 (store = единственный source of
+truth — в v2 source of truth = фактическое состояние сервера, локальный стор =
+адресная книга + кэш знаний).
+
+## Философия v2 (формулировка владельца, 2026-12-28)
+
+1. **Приложение — единственный «мозговой центр».** Оно одно: знает обо всех
+   нодах, строит цепи, создаёт пользователей, оутбанды, маршрутизацию.
+2. **На сервере нет следов оркестратора.** Приложение подключается по SSH и
+   настраивает сервер конфигами (sing-box, awg, caddy, тулзы). Панель на
+   сервере не видна.
+3. **Адресная книга + обновление знаний при подключении.** Приложение помнит,
+   где что находится, но при коннекте переоткрывает сервер (inspect): бинарники,
+   версии, конфиги, сервисы — и показывает актуальное состояние в UI. Если на
+   ноде уже стоит sing-box / бинари другой такой же панели — подтянуть знания
+   и отобразить.
+4. **Швейцарский нож — один бинарник:** панель (Axum+HTMX) + телеграм-бот +
+   страница подписок. Режимы установки на сервер: «бот» или «панель»
+   (headless-инстанс + relay для доступа извне).
+5. **Подписки:** страница per-user; выбираем, к каким нодам у клиента доступ.
+   Ссылки нод могут быть с разных серверов, хостинг подписок — в одном месте.
+6. **Сторонние установки — граждане первого класса.** При инспекте детектятся и
+   становятся управляемыми: sing-box/amnezia-бинари, тулзы pumbax
+   (awg-multi-script, awg-toolza3.0, telemt-manager, naiv, keenetic-info),
+   панели 3x-ui / lucx-ui / x-ui-семейства и любые другие найденные панели
+   и бинари.
+7. **Мобильное приложение — позже.** Не строим, но хендлеры сразу
+   API-дружелюбны (HTMX-фрагмент или JSON из одного обработчика), чтобы
+   мобильный клиент лёг на тот же API.
+
+Заморозки и границы переносятся как есть: TUIC/Hysteria2 frozen, прод GCP не
+трогаем, ship-first: AWG (kernel), VLESS+Reality+XHTTP, MTProxy/Telemt,
+Naive+Mieru.
+
+## Сторонние панели и бинари (3x-ui / lucx-ui / pumbax / прочие)
+
+Детект и управление — часть ядра v2, не опция:
+
+- **Реестр детекторов** (`src/inspect/`): каждый объект описан данными
+  (пути, systemd-юниты, команда версии, парсер) → `Detected { kind, version,
+  paths, status }`. Новая панель/тулза = новая запись реестра, без новой логики.
+- **Три уровня управления** (UI показывает текущий уровень каждого объекта):
+  1. `observed` — только отобразить: версия, статус сервиса, конфиг.
+  2. `managed` — управление жизненным циклом через известный интерфейс объекта:
+     systemctl start/stop/restart/enable, апдейт бинаря, правка конфига.
+  3. `adopted` — импорт под наше управление: клиенты/инбаунды 3x-ui/lucx-ui
+     (sqlite `x-ui.db`) → наши User/NodeInbound; эталон v1: takeover/panel_import.
+- Знания о сторонних установках перечитываются при каждом коннекте
+  (философия п.3), кэш не используется как источник.
+
+## Стек
+
+- Rust, один крейт `angry-box`: `Cargo.toml` + `src/` в корне репо, рядом с
+  Go-деревом до паритета.
+- UI: Axum + HTMX + Tailwind/DaisyUI; правило #1 из `05-rules.md` переносится
+  (i18n en/ru, никаких React/Vue; шаблонизатор — askama, аналог templ).
+- SSH: russh; TOFU из `05-rules.md` #3 переносится (непроверенный host key =
+  отказ до подтверждения оператором).
+- Store: `src/store.rs` байт-в-байт совместим с Go (`ABENC1` + nonce(12) +
+  AES-256-GCM): существующие `store.json` + `.key` читаются/пишутся без
+  миграции; golden-вектор, сгенерированный Go, зашит тестом.
+- Дефолтный путь стора = порт `config.DefaultStorePath` (root → /var/lib,
+  XDG, APPDATA).
+
+## Порядок порта (roadmap)
+
+1. [x] store: crypto + default path — `src/store.rs`.
+2. [x] model: `internal/domain/model/panel.go` → `src/model/` (serde-структуры).
+3. [x] ssh + TOFU (russh) → `src/ssh.rs`. Pool/Ping/RemoteForward — при
+   надобности (свежий коннект на операцию; forward — с шагом 9).
+4. [x] inspect-on-connect + реестр детекторов: sing-box/amnezia/caddy/acme/sub/
+   тулзы pumbax/панели 3x-ui-lucx-ui/прочие → `src/inspect.rs`
+   (эталон: takeover/detect, utilities). Реестр — данные (DetectorSpec):
+   новая панель/тулза = запись REGISTRY. Знания обновляются в NodeInfo
+   (утилиты) через apply_knowledge; live-проверка: `angry-box ssh inspect`.
+5. [x] Адаптеры управления сторонними установками: observed→managed→adopted
+   → `src/foreign.rs`. Импорт 3x-ui/lucx-ui: SQLite БД (rusqlite bundled)
+   → inbounds→NodeInbound (vless+reality с приватником/shortId, naive/mieru/
+   trusttunnel с НОВЫМИ кредами, mtproto→mtproxy секрет+домен), клиенты→User
+   (дедуп tg/email со слиянием ключ-стилей, трафик фолдится 1 раз, first_use),
+   routing (только direct/block, geosite/geoip)→RouteRule. Managed:
+   systemctl-опции unit_action/unit_is_active. CLI: `ssh adopt-panel`.
+   Правило #6: отчёт обо всём пропущенном.
+6. [~] Генерация конфигов sing-box/AWG — СРЕЗ 1: cryptogen (`src/crypto.rs`)
+   + AWG-конфы (`src/awg.rs`, golden с Go). СРЕЗ 2 ГОТОВ: sing-box JSON
+   (`src/singbox.rs`) — типы types.go (amnezia-box 1.14), generate_standalone_node
+   (vless-reality/naive/mieru/trusttunnel/mtproxy + ws-fallback, self-signed
+   через rcgen), клиентские URI (vless-reality/naive/mieru/trusttunnel/awg,
+   url.Values-сортировка реплицирована). СРЕЗ 3 (осталось): merged node config
+   с roles/чинами (BuildRoutingSection/BuildDNSWithDetour, AWG TUN-overlay,
+   userspace AWG3 endpoint, XHTTP transport, mieru/naive per-user users[]).
+7. Applier: push + rollback (правило #7) → `src/applier/` (эталон: applier_push.go).
+8. Web UI: dashboard, nodes, chains, users, subs, settings (+ карточки
+   сторонних установок на странице ноды).
+9. Подписки per-user (выбор нод; форматы raw/b64/clash/singbox).
+10. Установка на сервер: bot / panel (headless + relay).
+11. Телеграм-бот (teloxide; эталон internal/bot).
+
+## Во время перехода
+
+- Go-дерево заморожено для фич; Rust-модуль сверяется с эталоном до удаления Go.
+- Правка Go-логики и порт одного модуля — разные коммиты, не смешивать.

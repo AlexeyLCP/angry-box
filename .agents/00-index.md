@@ -13,6 +13,7 @@ Do not read every file. Session default: this file + `01-purpose.md` + `05-rules
 | `07-debug-ui.md` | HTMX / templ / store deadlock. |
 | `07-debug-awg.md` | AWG kernel/userspace/HPK/CPS known issues. |
 | `07-debug-deploy.md` | Apply/rollback, per-client routing, ResolveNodes. |
+| `08-v2-rust.md` | v2-переписывание на Rust: философия, стек, порядок порта. |
 
 Also on demand: `docs/PROGRESS.md` last 1–2 entries.
 

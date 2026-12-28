@@ -1,0 +1,348 @@
+//! angry-box v2 (Rust) — швейцарский нож: панель (Axum+HTMX), телеграм-бот,
+//! страница подписок. Философия v2 (.agents/08-v2-rust.md): приложение —
+//! единственный «мозговой центр», подключается к серверам по SSH и настраивает
+//! их конфигами; на сервере нет следов оркестратора. Адресная книга локально,
+//! знания о сервере обновляются при каждом подключении (inspect-on-connect).
+
+mod awg;
+mod crypto;
+mod foreign;
+mod inspect;
+mod model;
+mod singbox;
+mod ssh;
+mod store;
+mod web;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const USAGE: &str = "\
+angry-box v2 (Rust)
+
+USAGE:
+    angry-box serve [--file PATH] [--addr ADDR]   панель (Axum + HTMX), дефолт 127.0.0.1:8080
+    angry-box store info [--file PATH]            краткая сводка по store.json
+    angry-box ssh probe --addr A --user U --key K [--file PATH]
+                                                  SSH-проверка: TOFU ключа хоста + uname
+    angry-box ssh inspect --addr A --user U --key K [--sudo] [--file PATH]
+                                                  инспект ноды: sing-box/AWG/xray/caddy/
+                                                  x-ui/pumbax-тулзы → обновление знаний
+    angry-box ssh adopt-panel --addr A --user U --key K [--node ID] [--sudo] [--file PATH]
+                                                  adopted: скачает БД 3x-ui/lucx-ui и
+                                                  импортирует инбаунды/клиентов/правила
+";
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        args.push("serve".into());
+    }
+    match args[0].as_str() {
+        "serve" => serve(&args).await,
+        "store" => match args.get(1).map(String::as_str) {
+            Some("info") => store_info(&args),
+            _ => usage(),
+        },
+        "ssh" => match args.get(1).map(String::as_str) {
+            Some("probe") => ssh_probe(&args).await,
+            Some("inspect") => ssh_inspect(&args).await,
+            Some("adopt-panel") => ssh_adopt_panel(&args).await,
+            _ => usage(),
+        },
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        _ => usage(),
+    }
+}
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
+    std::process::exit(2);
+}
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    let addr = flag(args, "--addr").unwrap_or_else(|| "127.0.0.1:8080".into());
+    if let Some(dir) = sp.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    // Как в Go: serve вызывает EnsureStoreKey — демон никогда не пишет plaintext.
+    store::ensure_store_key(&sp)?;
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    eprintln!("angry-box v2: слушаю http://{addr}  (store: {})", sp.display());
+    axum::serve(listener, web::router(web::AppState { store_path: sp })).await?;
+    Ok(())
+}
+
+fn store_info(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    match store::read_store_typed(&sp) {
+        Ok((sf, encrypted)) => {
+            println!("store: {}", sp.display());
+            println!("encrypted: {encrypted}");
+            println!(
+                "schema: {}  revision: {}",
+                sf.schema_version, sf.revision
+            );
+            println!(
+                "hosts: {}  chains: {}  users: {}  ноды: {}  профили: {}",
+                sf.hosts.len(),
+                sf.chains.len(),
+                sf.users.len(),
+                sf.node_infos.len(),
+                sf.inbound_profiles.len()
+            );
+            Ok(())
+        }
+        Err(store::StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("store не найден: {}", sp.display());
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// ssh inspect: подключение → проба реестра → отчёт → обновление знаний в
+/// сторах (known_hosts + утилиты существующей NodeInfo). Философия v2 п.3.
+async fn ssh_inspect(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = flag(args, "--addr").unwrap_or_default();
+    let user = flag(args, "--user").unwrap_or_else(|| "root".into());
+    let key = flag(args, "--key").unwrap_or_default();
+    let sudo = args.iter().any(|a| a == "--sudo");
+    if addr.is_empty() || key.is_empty() {
+        usage();
+    }
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    let sf = Arc::new(Mutex::new(match store::read_store_typed(&sp) {
+        Ok((sf, _)) => sf,
+        Err(_) => model::StoreFile::new(),
+    }));
+
+    let cred = ssh::resolve_credential(
+        &key,
+        &sf.lock()
+            .unwrap()
+            .settings
+            .as_ref()
+            .map(|s| s.ssh_keys.clone())
+            .unwrap_or_default(),
+    )?;
+    let mut client = ssh::SshClient::connect(
+        &addr,
+        &user,
+        &cred,
+        Box::new(ssh::StoreGate { store: sf.clone() }),
+    )
+    .await?;
+    let report = inspect::inspect_node(&mut client, sudo, &addr).await;
+    client.close().await;
+    let report = report?;
+
+    print_inspect_report(&report);
+
+    // Обновление знаний: known_hosts + утилиты существующей ноды.
+    let added = {
+        let mut sf = sf.lock().unwrap();
+        let n = inspect::apply_knowledge(&mut sf, &addr, &report);
+        store::write_store_file(&sp, &sf)?;
+        n
+    };
+    if added > 0 {
+        println!("знания обновлены: {added} утилит(а) добавлено в NodeInfo {addr}");
+    } else {
+        println!("знания в сторе актуальны (или нода ещё не добавлена в панель — add node это сделает)");
+    }
+    Ok(())
+}
+
+fn print_inspect_report(r: &inspect::InspectReport) {
+    println!(
+        "node {} — os: {}",
+        r.addr,
+        r.os.as_deref().unwrap_or("?")
+    );
+    if r.items.is_empty() {
+        println!("находок нет — чистый сервер");
+    } else {
+        println!("== находки ==");
+        for d in &r.items {
+            let role = match d.role {
+                inspect::Role::Vpn => "vpn",
+                inspect::Role::Panel => "panel",
+                inspect::Role::Utility => "utility",
+                inspect::Role::Tool => "tool",
+            };
+            let mut line = format!("[{} {role}]", d.kind);
+            if let Some(u) = &d.unit {
+                line.push_str(&format!(" unit={u}"));
+            }
+            if d.active {
+                line.push_str(" ACTIVE");
+            } else if d.enabled {
+                line.push_str(" enabled");
+            }
+            if let Some(v) = &d.version {
+                line.push_str(&format!(" v={v}"));
+            }
+            if let Some(c) = &d.config_path {
+                line.push_str(&format!(" cfg={c}"));
+            }
+            if let Some(n) = &d.note {
+                line.push_str(&format!(" — {n}"));
+            }
+            println!("{line}");
+        }
+    }
+    match &r.primary_vpn {
+        Some(pv) => {
+            println!(
+                "== чужой VPN (adopted-кандидат): {} unit={} cfg={}",
+                pv.kind,
+                pv.unit.as_deref().unwrap_or("?"),
+                pv.config_path.as_deref().unwrap_or("?")
+            );
+            for o in &r.other_vpns {
+                println!("   прочие: {o}");
+            }
+        }
+        None => println!("== чужой VPN не найден (или только наш scaffold) =="),
+    }
+    match &r.panel {
+        Some(p) => println!(
+            "== панель: {} db={} service={} active={}",
+            p.kind, p.db_path, p.service, p.active
+        ),
+        None => println!("== панели x-ui-семейства нет =="),
+    }
+}
+
+/// ssh adopt-panel: adopted-уровень (шаг 5). Скачивает SQLite БД панели
+/// 3x-ui/lucx-ui (download_file, бинарно-безопасно), парсит локально (слабые
+/// ноды никогда не парсят), конвертирует и вливает в стор. Отчёт — правило #6.
+async fn ssh_adopt_panel(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = flag(args, "--addr").unwrap_or_default();
+    let user = flag(args, "--user").unwrap_or_else(|| "root".into());
+    let key = flag(args, "--key").unwrap_or_default();
+    let node_id = flag(args, "--node").unwrap_or_default();
+    if addr.is_empty() || key.is_empty() {
+        usage();
+    }
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    let sf = Arc::new(Mutex::new(match store::read_store_typed(&sp) {
+        Ok((sf, _)) => sf,
+        Err(_) => model::StoreFile::new(),
+    }));
+
+    let cred = ssh::resolve_credential(
+        &key,
+        &sf.lock()
+            .unwrap()
+            .settings
+            .as_ref()
+            .map(|s| s.ssh_keys.clone())
+            .unwrap_or_default(),
+    )?;
+    let mut client = ssh::SshClient::connect(
+        &addr,
+        &user,
+        &cred,
+        Box::new(ssh::StoreGate { store: sf.clone() }),
+    )
+    .await?;
+    let data = client.download_file(inspect::PANEL_DB_PATH).await;
+    client.close().await;
+    let data = data?;
+
+    let db = foreign::parse_panel_db(&data)?;
+    let nid = if node_id.is_empty() { &addr } else { &node_id };
+    let res = foreign::convert_panel_import(nid, &db);
+
+    println!("панель {} — скачано {} байт БД", inspect::PANEL_DB_PATH, data.len());
+    if res.report.is_empty() {
+        println!("отчёт: пусто (импортировать нечего)");
+    }
+    for line in &res.report {
+        println!("  • {line}");
+    }
+    let (ib, us, rr) = {
+        let mut sf = sf.lock().unwrap();
+        let counts = foreign::apply_panel_import(&mut sf, nid, &res);
+        store::write_store_file(&sp, &sf)?;
+        counts
+    };
+    println!(
+        "== применено в стор: инбаундов {ib}, юзеров {us}, правил {rr} (нода \"{nid}\")"
+    );
+    if ib == 0 && us == 0 && rr == 0 {
+        eprintln!("нода \"{nid}\" не найдена в сторе — добавь ноду (UI/карточка) и повтори, юзеры и правила всё равно применены");
+    }
+    Ok(())
+}
+
+/// ssh probe: dial + TOFU + uname. Живая проверка шага 3 (руками на стенде).
+/// Первое подключение отказывает с отпечатком — это ожидаемое поведение TOFU.
+async fn ssh_probe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = flag(args, "--addr").unwrap_or_default();
+    let user = flag(args, "--user").unwrap_or_else(|| "root".into());
+    let key = flag(args, "--key").unwrap_or_default();
+    if addr.is_empty() || key.is_empty() {
+        usage();
+    }
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    let sf = Arc::new(Mutex::new(match store::read_store_typed(&sp) {
+        Ok((sf, _)) => sf,
+        Err(_) => model::StoreFile::new(), // нет стора — начнём с чистого (TOFU всё равно спросит)
+    }));
+
+    let cred = ssh::resolve_credential(&key, &sf.lock().unwrap().settings.as_ref().map(|s| s.ssh_keys.clone()).unwrap_or_default())?;
+    let mut client = ssh::SshClient::connect(
+        &addr,
+        &user,
+        &cred,
+        Box::new(ssh::StoreGate { store: sf.clone() }),
+    )
+    .await?;
+    let out = client.run("uname -a && sing-box version 2>/dev/null | head -1", std::time::Duration::from_secs(15)).await;
+    client.close().await;
+    match out {
+        Ok(o) => {
+            println!("OK exit={}:\n{}{}", o.exit_code, o.stdout, o.stderr);
+            // сохраняем стор (first-seen записи TOFU)
+            store::write_store_file(&sp, &sf.lock().unwrap())?;
+            Ok(())
+        }
+        Err(ssh::SshError::HostKey(hk)) => {
+            store::write_store_file(&sp, &sf.lock().unwrap())?;
+            if hk.changed {
+                eprintln!("ОТКАЗ: ключ сервера ИЗМЕНИЛСЯ. {hk}");
+            } else {
+                eprintln!("ОТКАЗ (TOFU): ключ не подтверждён. {hk}\nПодтверди отпечаток в UI (или trusted=true в стор-записи known_hosts) и повтори.");
+            }
+            Err(hk.into())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
