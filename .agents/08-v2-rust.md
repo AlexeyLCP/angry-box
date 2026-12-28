@@ -135,9 +135,20 @@ Naive+Mieru.
    громкий отказ). CLI: `ssh install-caddy --domain D` (знания: tls_domain +
    utility caddy). shortcut: без layer4-SNI/ремапа портов (caddy только на
    ноды со свободными 80/443), без fakesite (404), без ручного acme
-   (auto_https). Режим «бот» — с шагом 11; self-install (systemd unit
-   самой панели + release-ассеты) — с релизом.
-11. Телеграм-бот (teloxide; эталон internal/bot).
+   (auto_https). Режим «бот» = бот в том же serve (шаг 11); self-install
+   (systemd unit самой панели + release-ассеты) — с релизом.
+11. [x] Телеграм-бот → `src/bot.rs` (порт internal/bot: bot.go + notify.go;
+    клиент — teloxide 0.14 rustls, long-polling в serve). Команды Go-вербат:
+    /start [код] (привязка через /link, TTL 10 мин, лимитер брутфорса
+    ≤5/15мин), /status, /config (подписки с нод caddy+tls_domain,
+    lazy-минтинг токена), /online, /nodes, /users, /link <юзер> (админ-
+    гейты). Notify-цикл раз в час: дедлайны start_on_first_use (expires_at :=
+    activation_deadline + audit) и предупреждения за 72ч — одно на ExpiresAt
+    (expiry_notified_at), notify chat + привязанному юзеру. Ядро — чистые
+    функции (tick_users/handle_text/handle_start/bind_allowed_core/human_bytes
+    /fmt_go) — 12 тестов. CLI: `bot config` (токен/админы/notify-чат;
+    применение — перезапуском serve, shortcut). i18n ru/en Go-вербат.
+    shortcut: NotifyAuthLockout — с портом лимитера авторизации панели.
 
 ## Во время перехода
 

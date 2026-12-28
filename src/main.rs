@@ -6,6 +6,7 @@
 
 mod applier;
 mod awg;
+mod bot;
 mod caddy;
 mod chains;
 mod crypto;
@@ -33,6 +34,9 @@ angry-box v2 (Rust)
 USAGE:
     angry-box serve [--file PATH] [--addr ADDR]   панель (Axum + HTMX), дефолт 127.0.0.1:8080
     angry-box store info [--file PATH]            краткая сводка по store.json
+    angry-box bot config --token T [--admin 1,2] [--notify 9] [--disable] [--file PATH]
+                                                  настроить флитовый Telegram-бот
+                                                  (вступает в силу при перезапуске serve)
     angry-box subs push --addr A --user U --key K [--sudo] [--file PATH]
                                                   пуш подписок всех юзеров на ноду
                                                   (caddy раздаёт /sub/<token>)
@@ -73,6 +77,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         "subs" => match args.get(1).map(String::as_str) {
             Some("push") => subs_push(&args).await,
+            _ => usage(),
+        },
+        "bot" => match args.get(1).map(String::as_str) {
+            Some("config") => bot_config(&args),
             _ => usage(),
         },
         "ssh" => match args.get(1).map(String::as_str) {
@@ -137,12 +145,36 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("angry-box v2: слушаю http://{addr}  (store: {})", sp.display());
     // Реле панели (ssh -R через ноды с caddy + opt-in) живут вместе с панелью.
     relay::start_all_relays(&sp, &addr);
+    // Телеграм-бот: включён в настройках (enabled + токен). Смена конфига —
+    // перезапуском serve (shortcut).
+    let write_lock = Arc::new(Mutex::new(()));
+    let bot_cfg = {
+        let sf = store::read_store_typed(&sp).map(|(s, _)| s).unwrap_or_default();
+        let cfg = bot::cfg_ready(&sf.settings.as_ref().and_then(|s| s.telegram_bot.clone()));
+        let lang = i18n::normalize(
+            &sf.settings
+                .as_ref()
+                .and_then(|s| s.language.clone())
+                .unwrap_or_default(),
+        );
+        cfg.map(|c| bot::BotState {
+            store_path: sp.clone(),
+            write_lock: write_lock.clone(),
+            cfg: c,
+            lang,
+        })
+    };
+    if let Some(st) = bot_cfg {
+        tokio::spawn(bot::run(Arc::new(st)));
+    } else {
+        eprintln!("telegram bot выключен (settings.telegram_bot.enabled=false или токена нет)");
+    }
     axum::serve(
         listener,
         web::router(web::AppState {
             store_path: sp.clone(),
             sessions: Arc::new(Mutex::new(HashSet::new())),
-            write_lock: Arc::new(Mutex::new(())),
+            write_lock: write_lock.clone(),
             listen_addr: addr.clone(),
         }),
     )
@@ -473,6 +505,46 @@ async fn ssh_replace_panel(args: &[String]) -> Result<(), Box<dyn std::error::Er
             Err(e.into())
         }
     }
+}
+
+/// bot config: настроить флитовый бот в settings (токен, админы, notify-чат).
+/// Вступает в силу при перезапуске serve (shortcut: страница settings —
+/// шаг 8 срез 2, бот перезапускается там по-Go).
+fn bot_config(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let token = flag(args, "--token").unwrap_or_default();
+    let disable = args.iter().any(|a| a == "--disable");
+    if token.is_empty() && !disable {
+        usage();
+    }
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    let mut sf = match store::read_store_typed(&sp) {
+        Ok((sf, _)) => sf,
+        Err(_) => model::StoreFile::new(),
+    };
+    let admin_ids: Vec<i64> = flag(args, "--admin")
+        .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    let notify_chat_id = flag(args, "--notify")
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let settings = sf.settings.get_or_insert_with(Default::default);
+    let mut cfg = settings.telegram_bot.clone().unwrap_or_default();
+    if !token.is_empty() {
+        cfg.token = Some(token);
+    }
+    if !admin_ids.is_empty() {
+        cfg.admin_ids = model::List(admin_ids);
+    }
+    if notify_chat_id != 0 {
+        cfg.notify_chat_id = notify_chat_id;
+    }
+    cfg.enabled = !disable;
+    settings.telegram_bot = Some(cfg);
+    store::write_store_file(&sp, &sf)?;
+    println!("бот настроен (enabled={}). Перезапусти serve, чтобы применить.", !disable);
+    Ok(())
 }
 
 /// subs push: пуш подписок всех юзеров на одну ноду (caddy раздаёт
