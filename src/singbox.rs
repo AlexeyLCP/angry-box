@@ -18,6 +18,7 @@
 
 use crate::model::NodeInbound;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::collections::BTreeMap;
 
 pub const DEFAULT_SNI: &str = "www.microsoft.com";
@@ -277,6 +278,8 @@ pub struct TunInbound {
     pub stack: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_route: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_redirect: Option<bool>,
     /// kernel AWG интерфейсы, напр. ["awg0"]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub include_interface: Vec<String>,
@@ -556,6 +559,514 @@ pub fn build_client_uri(p: ClientUriParams) -> String {
     }
 }
 
+// ─── RoutingPlan: пресетный routing (портированное подмножество пресетов) ────
+
+/// Срез пресета, который реально влияет на routing/DNS (Go:
+/// ConnectionPreset.Routing). Полная система пресетов — отдельный шаг;
+/// стор/plan в v2 могут нести этот срез прямо в NodeSettings.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RoutingPlan {
+    /// geoip страны, идущие напрямую ("ru", ...)
+    pub direct_geoip: Vec<String>,
+    /// geosite-имена напрямую ("category-ru", ...)
+    pub direct_geosite: Vec<String>,
+    /// доменные суффиксы всегда напрямую
+    pub direct_domains: Vec<String>,
+    /// geosite-имена под блок
+    pub block_geosite: Vec<String>,
+}
+
+const RULESET_GEOIP_URL: &str = "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set";
+const RULESET_GEOSITE_URL: &str =
+    "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set";
+
+/// Порт BuildRoutingSection: geo/geosite через rule_set (remote, бинарные .srs,
+/// детур через direct-out), доменные суффиксы — inline-правило, блок — geosite.
+pub fn build_routing_section(plan: &RoutingPlan, chain_outbound_tag: &str) -> RoutingSection {
+    let mut section = RoutingSection {
+        rules: Vec::new(),
+        final_: Some(chain_outbound_tag.to_string()),
+        auto_detect_interface: Some(true),
+        default_domain_resolver: Some("dns-direct".into()),
+        ..Default::default()
+    };
+    let mut rule_tags: Vec<String> = Vec::new();
+
+    for geo in &plan.direct_geoip {
+        let tag = format!("geoip-{geo}");
+        rule_tags.push(tag.clone());
+        section.rules.push(RouteRuleEntry {
+            rule_set: vec![tag],
+            outbound: Some("direct-out".into()),
+            ..Default::default()
+        });
+    }
+    for gs in &plan.direct_geosite {
+        rule_tags.push(gs.clone());
+        section.rules.push(RouteRuleEntry {
+            rule_set: vec![gs.clone()],
+            outbound: Some("direct-out".into()),
+            ..Default::default()
+        });
+    }
+    if !plan.direct_domains.is_empty() {
+        section.rules.push(RouteRuleEntry {
+            domain_suffix: plan.direct_domains.clone(),
+            outbound: Some("direct-out".into()),
+            ..Default::default()
+        });
+    }
+    for gs in &plan.block_geosite {
+        rule_tags.push(gs.clone());
+        section.rules.push(RouteRuleEntry {
+            rule_set: vec![gs.clone()],
+            outbound: Some("block".into()),
+            ..Default::default()
+        });
+    }
+    for tag in rule_tags {
+        let url = if tag.starts_with("geoip-") {
+            format!("{RULESET_GEOIP_URL}/{tag}.srs")
+        } else {
+            format!("{RULESET_GEOSITE_URL}/geosite-{tag}.srs")
+        };
+        section.rule_set.push(RuleSetEntry {
+            tag,
+            r#type: "remote".into(),
+            format: "binary".into(),
+            url: Some(url),
+            download_detour: Some("direct-out".into()),
+            update_interval: Some("24h".into()),
+            ..Default::default()
+        });
+    }
+    section
+}
+
+/// Порт BuildDNSWithDetour: DNS цепочки через TLS 1.1.1.1, direct через UDP
+/// 8.8.8.8; прямые домены — на dns-direct.
+pub fn build_dns_with_detour(
+    chain_outbound_tag: &str,
+    direct_domains: &[String],
+) -> serde_json::Value {
+    let mut dns = serde_json::json!({
+        "servers": [
+            {"tag": "dns-chain", "type": "tls", "server": "1.1.1.1", "detour": chain_outbound_tag},
+            {"tag": "dns-direct", "type": "udp", "server": "8.8.8.8", "detour": "direct-out"}
+        ],
+        "final": "dns-chain"
+    });
+    if !direct_domains.is_empty() {
+        dns["rules"] = serde_json::json!([
+            {"domain_suffix": direct_domains, "server": "dns-direct"}
+        ]);
+    }
+    dns
+}
+
+// ─── AWG TUN-overlay (awg_tun_overlay.go) ────────────────────────────────────
+
+pub const TUN_INBOUND_TAG: &str = "tun-in";
+const TUN_INTERFACE_NAME: &str = "sing-box-tun";
+const TUN_ADDRESS: &str = "172.16.250.1/30";
+const TUN_MTU: i32 = 1200;
+/// OFF (Go: defaultAutoRedirect): auto_redirect FATAL'ится без nftables/netlink
+/// (SagerNet#3789); включается явно после проверки хоста.
+pub const DEFAULT_AUTO_REDIRECT: bool = false;
+
+/// Параметры overlay-рендера (Go: AWGTUNOverlayParams, сокращено до используемого).
+pub struct AwgTunOverlayParams<'a> {
+    /// kernel AWG интерфейсы; пусто → ["awg0"]
+    pub include_interfaces: Vec<String>,
+    /// awg-exit-nX интерфейсы балансера (по одному direct outbound с
+    /// bind_interface). Пусто = одиночный egress.
+    pub exit_interfaces: Vec<String>,
+    /// Тег fallback-группы (round-robin на нашем форке); пусто = нет балансера.
+    pub balancer_tag: &'a str,
+    /// Inter-node outbound для линейной цепочки (приоритет над балансером).
+    pub forward_outbound: &'a str,
+    pub auto_redirect: Option<bool>,
+}
+
+/// Порт BuildAWGTUNOverlay: TUN инбаунд + direct-аутбаунды + fallback + правила.
+/// Kernel владеет интерфейсами; endpoints[] в sing-box пусты — намеренно.
+pub fn build_awg_tun_overlay(
+    p: AwgTunOverlayParams,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>, Vec<RouteRuleEntry>) {
+    let include = if p.include_interfaces.is_empty() {
+        vec!["awg0".to_string()]
+    } else {
+        p.include_interfaces
+    };
+    let auto_redirect = p.auto_redirect.unwrap_or(DEFAULT_AUTO_REDIRECT);
+
+    let tun = serde_json::to_value(TunInbound {
+        r#type: "tun".into(),
+        tag: TUN_INBOUND_TAG.into(),
+        interface_name: Some(TUN_INTERFACE_NAME.into()),
+        address: vec![TUN_ADDRESS.into()],
+        mtu: Some(TUN_MTU),
+        // stack "mixed": kernel TCP + gVisor UDP — stack "system" ломает QUIC
+        stack: Some("mixed".into()),
+        auto_route: Some(true),
+        auto_redirect: Some(auto_redirect),
+        include_interface: include.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut outbounds = vec![serde_json::to_value(DirectOutbound {
+        r#type: "direct".into(),
+        tag: "direct".into(),
+        ..Default::default()
+    })
+    .unwrap()];
+
+    let mut exit_tags: Vec<String> = Vec::new();
+    for iface in &p.exit_interfaces {
+        let tag = format!("direct-{iface}");
+        outbounds.push(serde_json::to_value(DirectOutbound {
+            r#type: "direct".into(),
+            tag: tag.clone(),
+            bind_interface: Some(iface.clone()),
+            ..Default::default()
+        })
+        .unwrap());
+        exit_tags.push(tag);
+    }
+
+    let mut route_out = "direct".to_string();
+    if !p.balancer_tag.is_empty() && exit_tags.len() > 1 {
+        outbounds.push(serde_json::json!({
+            "type": "fallback",
+            "tag": p.balancer_tag,
+            "outbounds": exit_tags,
+            "blacklist_timeout": "30s"
+        }));
+        route_out = p.balancer_tag.to_string();
+    } else if exit_tags.len() == 1 {
+        route_out = exit_tags[0].clone();
+    }
+    if !p.forward_outbound.is_empty() {
+        route_out = p.forward_outbound.to_string();
+    }
+
+    let route = vec![
+        RouteRuleEntry { action: Some("sniff".into()), ..Default::default() },
+        RouteRuleEntry {
+            protocol: vec!["dns".into()],
+            action: Some("hijack-dns".into()),
+            ..Default::default()
+        },
+        RouteRuleEntry {
+            inbound: vec![TUN_INBOUND_TAG.into()],
+            outbound: Some(route_out),
+            ..Default::default()
+        },
+    ];
+
+    (vec![tun], outbounds, route)
+}
+
+// ─── Per-inbound рендер с юзерами (buildStandaloneInOut) ─────────────────────
+
+/// Юзеры инбаунда: протокольные креды + фильтр ForUsers (пустой = все).
+/// AWG юзеры сюда не попадают — их пиры живут в awg0.conf (kernel).
+pub fn users_by_inbound<'a>(
+    inbounds: &'a [NodeInbound],
+    users: &'a [crate::model::User],
+) -> HashMap<String, Vec<&'a crate::model::User>> {
+    let mut map: HashMap<String, Vec<&crate::model::User>> = HashMap::new();
+    let has = |u: &crate::model::User, f: &dyn Fn(&crate::model::User) -> bool| f(u);
+    let _ = has;
+    for ib in inbounds {
+        let tag = match &ib.tag {
+            Some(t) if !t.is_empty() => t.clone(),
+            _ => continue, // без тега юзеров не назначить (legacy sa-<i> в Go)
+        };
+        let list: Vec<&crate::model::User> = users
+            .iter()
+            .filter(|u| {
+                if !u.active {
+                    return false;
+                }
+                if !ib.for_users.0.is_empty() && !ib.for_users.iter().any(|id| *id == u.id) {
+                    return false;
+                }
+                match ib.protocol.as_str() {
+                    "vless-reality" => !crate::model::s(&u.vless_uuid).is_empty(),
+                    "naive" => {
+                        !crate::model::s(&u.naive_username).is_empty()
+                            && !crate::model::s(&u.naive_password).is_empty()
+                    }
+                    "mieru" => {
+                        !crate::model::s(&u.mieru_username).is_empty()
+                            && !crate::model::s(&u.mieru_password).is_empty()
+                    }
+                    "trusttunnel" => {
+                        !crate::model::s(&u.trusttunnel_username).is_empty()
+                            && !crate::model::s(&u.trusttunnel_password).is_empty()
+                    }
+                    _ => false,
+                }
+            })
+            .collect();
+        map.insert(tag, list);
+    }
+    map
+}
+
+/// Порт buildStandaloneInOut: один инбаунд с per-user Users[].
+/// shared-UUID первым (совместимость старых клиентов), затем по юзеру;
+/// неактивные и без кредов — мимо. AWG → None (kernel, TUN-overlay на ноде);
+/// mtproxy → None (node-level, у него свой список из стора).
+#[allow(clippy::too_many_arguments)]
+pub fn build_standalone_inout(
+    ib: &NodeInbound,
+    tag: &str,
+    users: &[&crate::model::User],
+    sni: &str,
+) -> Option<serde_json::Value> {
+    let sni = if sni.is_empty() { DEFAULT_SNI } else { sni };
+    let server_name = match &ib.server_name {
+        Some(s) if !s.is_empty() => s.clone(),
+        _ => sni.to_string(),
+    };
+    let listen = "0.0.0.0";
+    let port = ib.port;
+    let uuid = crate::model::s(&ib.uuid).to_string();
+
+    match ib.protocol.as_str() {
+        "vless-reality" => {
+            // shared UUID первым (pre-multi-user клиенты живы), затем по юзеру
+            let mut vusers = vec![VlessUser {
+                name: "user".into(),
+                uuid: uuid.clone(),
+                flow: Some("xtls-rprx-vision".into()),
+            }];
+            let mut seen: Vec<&str> = vec![&uuid];
+            for u in users {
+                let u_uuid = crate::model::s(&u.vless_uuid);
+                if u_uuid.is_empty() || seen.contains(&u_uuid) {
+                    continue;
+                }
+                seen.push(u_uuid);
+                vusers.push(VlessUser {
+                    name: u.name.clone(),
+                    uuid: u_uuid.to_string(),
+                    flow: Some("xtls-rprx-vision".into()),
+                });
+            }
+            Some(serde_json::to_value(VlessInbound {
+                r#type: "vless".into(),
+                tag: tag.into(),
+                listen: listen.into(),
+                listen_port: port,
+                users: vusers,
+                tls: Some(InboundTlsOptions {
+                    enabled: true,
+                    server_name: Some(server_name.clone()),
+                    reality: Some(InboundRealityOptions {
+                        enabled: true,
+                        private_key: crate::model::s(&ib.server_priv_key).to_string(),
+                        short_id: vec![crate::model::s(&ib.short_id).to_string()],
+                        handshake: Some(RealityHandshake {
+                            server: server_name,
+                            server_port: 443,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap())
+        }
+        "naive" => {
+            let nusers: Vec<NaiveUser> = users
+                .iter()
+                .map(|u| NaiveUser {
+                    username: crate::model::s(&u.naive_username).to_string(),
+                    password: crate::model::s(&u.naive_password).to_string(),
+                })
+                .collect();
+            Some(serde_json::to_value(NaiveInbound {
+                r#type: "naive".into(),
+                tag: tag.into(),
+                listen: listen.into(),
+                listen_port: port,
+                users: nusers,
+                network: Some("tcp".into()),
+                tls: Some(tls_with_cert(&server_name, &["h2"], ib)),
+            })
+            .unwrap())
+        }
+        "trusttunnel" => {
+            let tusers: Vec<NamePasswordUser> = users
+                .iter()
+                .map(|u| NamePasswordUser {
+                    name: crate::model::s(&u.trusttunnel_username).to_string(),
+                    password: crate::model::s(&u.trusttunnel_password).to_string(),
+                })
+                .collect();
+            Some(serde_json::to_value(TrustTunnelInbound {
+                r#type: "trusttunnel".into(),
+                tag: tag.into(),
+                listen: listen.into(),
+                listen_port: port,
+                users: tusers,
+                network: Some("tcp".into()),
+                tls: Some(tls_with_cert(&server_name, &["h2"], ib)),
+            })
+            .unwrap())
+        }
+        "mieru" => {
+            let transport = if crate::model::s(&ib.mieru_transport).is_empty() {
+                "TCP"
+            } else {
+                crate::model::s(&ib.mieru_transport)
+            };
+            let musers: Vec<MieruUser> = users
+                .iter()
+                .map(|u| MieruUser {
+                    name: crate::model::s(&u.mieru_username).to_string(),
+                    password: crate::model::s(&u.mieru_password).to_string(),
+                })
+                .collect();
+            Some(serde_json::to_value(MieruInbound {
+                r#type: "mieru".into(),
+                tag: tag.into(),
+                listen: listen.into(),
+                listen_port: port,
+                users: musers,
+                transport: Some(transport.into()),
+            })
+            .unwrap())
+        }
+        // "awg": kernel-архитектура — sing-box здесь пуст; AWG3Mode userspace
+        // fallback (редкий opt-in) — срез 4. "mtproxy": node-level из стора.
+        _ => None,
+    }
+}
+
+/// Полный секрет MTProxy (Go: MTProxyFullSecret): "ee" + secret_hex + hex(domain).
+pub fn mtproxy_full_secret(secret_hex: &str, domain: &str) -> String {
+    let dom_hex: String = domain
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("ee{secret_hex}{dom_hex}")
+}
+
+/// Node-level mtproxy инбаунд (Go: buildMTProxyInbound — из стора, не из
+/// инбаунда: у buildStandaloneInOut нет списка MTProxy-юзеров).
+pub fn build_mtproxy_node_inbound(
+    tag: &str,
+    port: i32,
+    users: &[(String, String, String)],
+) -> serde_json::Value {
+    serde_json::to_value(MtproxyInbound {
+        r#type: "mtproxy".into(),
+        tag: tag.into(),
+        listen: "0.0.0.0".into(),
+        listen_port: port,
+        users: users
+            .iter()
+            .map(|(name, secret, domain)| MtproxyUser {
+                name: name.clone(),
+                secret: mtproxy_full_secret(secret, domain),
+            })
+            .collect(),
+    })
+    .unwrap()
+}
+
+// ─── Node-level merged генерация ─────────────────────────────────────────────
+
+/// Стандартный тег инбаунда (как в Go-рендере): сохранённый Tag или
+/// "inbound-{i}-{proto}".
+pub fn inbound_tag(ib: &NodeInbound, i: usize) -> String {
+    match &ib.tag {
+        Some(t) if !t.is_empty() => t.clone(),
+        _ => format!("inbound-{i}-{}", ib.protocol),
+    }
+}
+
+/// Полная сборка конфига ноды: standalone инбаунды (per-user Users[]) +
+/// node-level mtproxy + AWG TUN-overlay (kernel) + routing/DNS из плана.
+/// Это merged-аналог Go buildMergedNodeConfig для продуктовых протоколов
+/// (цепи/роли и transit-аутбаунды — следующий срез).
+pub fn generate_merged_node(
+    node: &crate::model::NodeInfo,
+    users: &[crate::model::User],
+    mtproxy_users: &[(String, String, String)],
+    plan: &RoutingPlan,
+    sni: &str,
+) -> Result<SingboxConfig, String> {
+    let by_tag = users_by_inbound(&node.inbounds, users);
+    let mut inbounds: Vec<serde_json::Value> = Vec::new();
+    let mut awg_kernel = false;
+
+    for (i, ib) in node.inbounds.0.iter().enumerate() {
+        let tag = inbound_tag(ib, i);
+        match ib.protocol.as_str() {
+            "awg" => {
+                awg_kernel = true; // TUN-overlay на ноде, peers в awg0.conf
+            }
+            "mtproxy" => {
+                if !mtproxy_users.is_empty() {
+                    inbounds.push(build_mtproxy_node_inbound(&tag, ib.port, mtproxy_users));
+                }
+            }
+            _ => {
+                let users_for = by_tag.get(&tag).cloned().unwrap_or_default();
+                if let Some(v) = build_standalone_inout(ib, &tag, &users_for, sni) {
+                    inbounds.push(v);
+                }
+            }
+        }
+    }
+
+    let mut outbounds: Vec<serde_json::Value> = vec![serde_json::to_value(DirectOutbound {
+        r#type: "direct".into(),
+        tag: "direct-out".into(),
+        ..Default::default()
+    })
+    .map_err(|e| e.to_string())?];
+
+    let mut section = build_routing_section(plan, "direct-out");
+
+    // AWG kernel: TUN-overlay (пере-нода, один раз) — блок-аутбаунд по плану.
+    if awg_kernel {
+        let (tun_in, tun_out, tun_rules) = build_awg_tun_overlay(AwgTunOverlayParams {
+            include_interfaces: vec!["awg0".into()],
+            exit_interfaces: Vec::new(),
+            balancer_tag: "",
+            forward_outbound: "",
+            auto_redirect: None,
+        });
+        inbounds.extend(tun_in);
+        outbounds.extend(tun_out);
+        section.rules.extend(tun_rules);
+    }
+    if !plan.block_geosite.is_empty() {
+        outbounds.push(serde_json::json!({"type": "block", "tag": "block"}));
+    }
+
+    Ok(SingboxConfig {
+        log: Some(LogOptions {
+            level: "info".into(),
+            output: "/var/log/sing-box/sing-box.log".into(),
+        }),
+        dns: Some(build_dns_with_detour("direct-out", &plan.direct_domains)),
+        endpoints: Vec::new(),
+        inbounds,
+        outbounds,
+        route: Some(section),
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,5 +1267,210 @@ mod tests {
         assert!(uri.contains(&format!("pbk={pub_b64}")));
         assert!(uri.contains("sid=SID1"));
         let _ = priv_b64;
+    }
+
+    // ─── Срез 3: per-user / TUN-overlay / routing / merged ───────────────────
+
+    fn user(id: &str, name: &str, uuid: &str) -> User {
+        User {
+            id: id.into(),
+            name: name.into(),
+            active: true,
+            vless_uuid: Some(uuid.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn vless_multi_user_shared_first_then_per_client() {
+        let ib = NodeInbound {
+            protocol: "vless-reality".into(),
+            port: 443,
+            uuid: Some("SHARED".into()),
+            server_priv_key: Some("PRIV".into()),
+            short_id: Some("SID".into()),
+            tag: Some("shop".into()),
+            ..Default::default()
+        };
+        let users = vec![
+            user("u1", "alice", "uuid-alice"),
+            user("u2", "bob", "uuid-bob"),
+            // дубль shared-UUID — не должен задвоиться
+            user("u3", "dup", "SHARED"),
+            user("u4", "off", "uuid-off"),
+        ];
+        let mut off = user("u4", "off", "uuid-off");
+        off.active = false;
+
+        let mut map = HashMap::new();
+        map.insert("shop".to_string(), vec![&users[0], &users[1], &users[2]]);
+        let users_slice = map.get("shop").unwrap().clone();
+
+        let v = build_standalone_inout(&ib, "shop", &users_slice, "").unwrap();
+        let inb = v.as_object().unwrap();
+        let arr = inb["users"].as_array().unwrap();
+        assert_eq!(arr.len(), 3, "shared + alice + bob");
+        assert_eq!(arr[0]["uuid"], "SHARED");
+        assert_eq!(arr[0]["name"], "user");
+        assert_eq!(arr[1]["uuid"], "uuid-alice");
+        assert_eq!(arr[1]["name"], "alice");
+        assert_eq!(arr[2]["uuid"], "uuid-bob");
+        assert_eq!(arr[2]["name"], "bob");
+        // все с flow vision
+        assert!(arr.iter().all(|u| u["flow"] == "xtls-rprx-vision"));
+        let _ = off;
+    }
+
+    #[tokio::test]
+    async fn merged_node_awg_tun_overlay_and_users() {
+        let mut sf = StoreFile::new();
+        sf.node_infos.0.push(NodeInfo {
+            host: Host { id: "n1".into(), addr: "n1:22".into(), ..Default::default() },
+            inbounds: crate::model::List(vec![
+                NodeInbound {
+                    protocol: "awg".into(),
+                    port: 51820,
+                    tag: Some("awg0-entry".into()),
+                    ..Default::default()
+                },
+                NodeInbound {
+                    protocol: "vless-reality".into(),
+                    port: 443,
+                    uuid: Some("SHARED".into()),
+                    server_priv_key: Some("PRIV".into()),
+                    short_id: Some("SID".into()),
+                    tag: Some("shop".into()),
+                    for_users: crate::model::List(vec!["u1".into()]),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        });
+        let users = vec![user("u1", "alice", "uuid-alice"), user("u2", "bob", "uuid-bob")];
+        let plan = RoutingPlan {
+            direct_geoip: vec!["ru".into()],
+            block_geosite: vec!["category-ads".into()],
+            ..Default::default()
+        };
+        let node = &sf.node_infos[0];
+        let cfg = generate_merged_node(node, &users, &[], &plan, "").unwrap();
+        let json = serde_json::to_value(&cfg).unwrap();
+
+        // TUN-overlay для kernel AWG: один tun-in, stack mixed, include awg0
+        let inb = json["inbounds"].as_array().unwrap();
+        assert_eq!(inb.len(), 2, "vless + tun (AWG в sing-box пуст)");
+        let tun = &inb[1];
+        assert_eq!(tun["type"], "tun");
+        assert_eq!(tun["tag"], "tun-in");
+        assert_eq!(tun["interface_name"], "sing-box-tun");
+        assert_eq!(tun["address"][0], "172.16.250.1/30");
+        assert_eq!(tun["mtu"], 1200);
+        assert_eq!(tun["stack"], "mixed");
+        assert_eq!(tun["auto_route"], true);
+        assert_eq!(tun["auto_redirect"], false);
+        assert_eq!(tun["include_interface"][0], "awg0");
+
+        // vless инбаунд с per-user: for_users=[u1] → только alice после shared
+        let vless = &inb[0];
+        let vu = vless["users"].as_array().unwrap();
+        assert_eq!(vu.len(), 2);
+        assert_eq!(vu[1]["uuid"], "uuid-alice");
+
+        // outbounds: direct-out + direct (overlay) + block (plan)
+        let obs = json["outbounds"].as_array().unwrap();
+        let tags: Vec<&str> = obs.iter().filter_map(|o| o["tag"].as_str()).collect();
+        assert!(tags.contains(&"direct-out"));
+        assert!(tags.contains(&"direct"));
+        assert!(tags.contains(&"block"));
+
+        // route: plan-правила (geoip ru direct) + overlay-правила в конце
+        let rules = json["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["rule_set"][0], "geoip-ru");
+        assert_eq!(rules[0]["outbound"], "direct-out");
+        assert!(rules.iter().any(|r| r["action"] == "sniff"));
+        assert!(rules.iter().any(|r| r["action"] == "hijack-dns"));
+        assert!(rules.iter().any(|r| r["inbound"][0] == "tun-in" && r["outbound"] == "direct"));
+        // rule_set URL: geoip-префикс → sing-geoip
+        let rs = json["route"]["rule_set"].as_array().unwrap();
+        assert_eq!(rs[0]["url"], format!("{RULESET_GEOIP_URL}/geoip-ru.srs"));
+        // DNS с detour
+        assert_eq!(json["dns"]["final"], "dns-chain");
+        assert_eq!(json["dns"]["servers"][0]["detour"], "direct-out");
+    }
+
+    #[test]
+    fn tun_overlay_balancer_and_forward() {
+        // два exit-интерфейса + балансер → fallback group
+        let (inb, obs, rules) = build_awg_tun_overlay(AwgTunOverlayParams {
+            include_interfaces: vec![],
+            exit_interfaces: vec!["awg-exit-n1".into(), "awg-exit-n2".into()],
+            balancer_tag: "awg-balancer",
+            forward_outbound: "",
+            auto_redirect: None,
+        });
+        assert_eq!(inb[0]["include_interface"][0], "awg0", "пусто → дефолт awg0");
+        let tags: Vec<&str> = obs.iter().filter_map(|o| o["tag"].as_str()).collect();
+        assert!(tags.contains(&"direct"));
+        assert!(tags.contains(&"direct-awg-exit-n1"));
+        assert!(tags.contains(&"direct-awg-exit-n2"));
+        assert!(tags.contains(&"awg-balancer"));
+        let fb = obs.iter().find(|o| o["tag"] == "awg-balancer").unwrap();
+        assert_eq!(fb["type"], "fallback");
+        assert_eq!(fb["outbounds"][0], "direct-awg-exit-n1");
+        assert_eq!(fb["blacklist_timeout"], "30s");
+        assert!(rules.iter().any(|r| r.outbound.as_deref() == Some("awg-balancer")));
+
+        // forward приоритетнее балансера
+        let (_, _, rules2) = build_awg_tun_overlay(AwgTunOverlayParams {
+            include_interfaces: vec![],
+            exit_interfaces: vec!["awg-exit-n1".into()],
+            balancer_tag: "b",
+            forward_outbound: "chain-out",
+            auto_redirect: None,
+        });
+        assert!(rules2.iter().any(|r| r.outbound.as_deref() == Some("chain-out")));
+    }
+
+    #[test]
+    fn routing_plan_urls_and_block() {
+        let plan = RoutingPlan {
+            direct_geoip: vec!["ir".into()],
+            direct_geosite: vec!["category-gov-ru".into()],
+            direct_domains: vec![".ru".into()],
+            block_geosite: vec!["category-ads".into()],
+            ..Default::default()
+        };
+        let s = build_routing_section(&plan, "direct-out");
+        assert_eq!(s.rules.len(), 4);
+        assert_eq!(s.rules[0].rule_set[0], "geoip-ir");
+        assert_eq!(s.rules[1].rule_set[0], "category-gov-ru");
+        assert_eq!(s.rules[2].domain_suffix[0], ".ru");
+        assert_eq!(s.rules[3].outbound.as_deref(), Some("block"));
+        let urls: Vec<&str> = s.rule_set.iter().filter_map(|r| r.url.as_deref()).collect();
+        assert!(urls.contains(&format!("{RULESET_GEOIP_URL}/geoip-ir.srs").as_str()));
+        assert!(urls.contains(&format!("{RULESET_GEOSITE_URL}/geosite-category-ads.srs").as_str()));
+        // detour + interval как в Go
+        assert!(s.rule_set.iter().all(|r| r.download_detour.as_deref() == Some("direct-out")));
+        assert!(s.rule_set.iter().all(|r| r.update_interval.as_deref() == Some("24h")));
+        assert_eq!(s.default_domain_resolver.as_deref(), Some("dns-direct"));
+    }
+
+    #[test]
+    fn mtproxy_secret_and_node_inbound() {
+        assert_eq!(
+            mtproxy_full_secret("00112233445566778899aabbccddeeff", "disk.yandex.ru"),
+            format!("ee00112233445566778899aabbccddeeff{}", hex_lower(b"disk.yandex.ru"))
+        );
+        let v = build_mtproxy_node_inbound(
+            "mt",
+            2053,
+            &[("alice".into(), "00112233445566778899aabbccddeeff".into(), "disk.yandex.ru".into())],
+        );
+        assert_eq!(v["type"], "mtproxy");
+        assert_eq!(v["users"][0]["secret"].as_str().unwrap().starts_with("ee0011"), true);
+    }
+
+    fn hex_lower(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
     }
 }

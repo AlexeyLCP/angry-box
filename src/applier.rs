@@ -287,7 +287,6 @@ async fn fail_with_rollback<P: Prober + Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     struct FakeProber {
         script: Vec<(String, (i32, String))>,
