@@ -150,8 +150,13 @@ Naive+Mieru.
     rp_filter=0, обфускация обоих концов из сида цепи), awg0 exit-ноды
     (10.11.0.1/24, peer-балансер, MASQUERADE обеих подсетей), TUN-балансер
     (include exit-интерфейсы, fallback-группа при >=2 выходах). LIVE: exit-conf
-    принят ядром n1 + restore. Осталось: AWG3 userspace fallback, apt-установка
-    amneziawg на свежих нодах, mtproxy из UI, SSH-key менеджер, HTMX-фрагменты.
+    принят ядром n1 + restore. AMNEZIAWG НА СВЕЖИХ НОДАХ + AWG3 USERSPACE ГОТОВЫ (11f25a9): ensure_awg_module
+    перед kernel-пушами (skip когда capable; скрипт байт-точен с Go — PPA/
+    DKMS PR#192/sha256 fail-closed), release публикует amneziawg-src.tar.gz;
+    v3 инбаунд = sing-box type:awg userspace endpoint (порт buildAWGUserIn-
+    boundMultiAddr, амнезия из сида, peers-юзеры; HPK — отдельный под-срез).
+    LIVE: v3 endpoint (51844) принят sing-box, kernel awg0 не пострадал.
+    Осталось: mtproxy из UI, SSH-key менеджер, HTMX-фрагменты.
     SELF-INSTALL (п.4) ГОТОВ: ssh install-self (headless-инстанс: systemd
     unit angry-box.service, store /var/lib/angry-box, тарболл релиза со
     стабильными именами angry-box-v2-linux-<arch>.tar.gz + sha256
