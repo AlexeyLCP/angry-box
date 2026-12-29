@@ -68,6 +68,8 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/chains/{name}/role", post(chain_set_role))
         .route("/ui/chains/{name}/delete", post(chain_delete))
         .route("/ui/settings", get(settings_page).post(settings_save))
+        .route("/ui/settings/keys-add", post(settings_keys_add))
+        .route("/ui/settings/keys-delete", post(settings_keys_delete))
         // ПУБЛИЧНЫЙ эндпоинт (вне auth): клиентские приложения Basic-Auth
         // не шлют — как в Go (registration на mux напрямую).
         .route("/sub/{token}", get(sub_endpoint))
@@ -120,10 +122,17 @@ pub struct LoginForm {
 async fn login_submit(
     State(st): State<AppState>,
     jar: CookieJar,
+    connect: axum::extract::ConnectInfo<std::net::SocketAddr>,
     Form(f): Form<LoginForm>,
 ) -> Response {
+    let ip = connect.0.ip().to_string();
     let sf = load_store(&st);
     let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    // Брутфорс-лимитер (Go NotifyAuthLockout): панель за реле = публичная
+    // поверхность атаки. 5 неудач за 15 минут → IP заблокирован + бот-алерт.
+    if auth_locked(&ip) {
+        return Html(render_login(&lang, Some(t(lang, "login.locked")))).into_response();
+    }
     let hash = sf
         .settings
         .as_ref()
@@ -131,8 +140,13 @@ async fn login_submit(
         .unwrap_or_default();
     let ok = !hash.is_empty() && bcrypt::verify(&f.password, &hash).unwrap_or(false);
     if !ok {
+        if auth_record_fail(&ip) {
+            // переход в lockout — один алерт оператору (fire-and-forget)
+            notify_lockout(&st, &ip, lang);
+        }
         return Html(render_login(&lang, Some(t(lang, "login.failed")))).into_response();
     }
+    auth_clear(&ip);
     let token = crate::crypto::random_hex(32);
     st.sessions.lock().unwrap().insert(token.clone());
     (
@@ -140,6 +154,69 @@ async fn login_submit(
         Redirect::to("/ui"),
     )
         .into_response()
+}
+
+// ─── Брутфорс-лимитер панели (Go NotifyAuthLockout) ──────────────────────────
+
+const LOCKOUT_LIMIT: usize = 5;
+const LOCKOUT_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+static AUTH_FAILS: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<std::time::Instant>>>> =
+    std::sync::Mutex::new(None);
+
+fn with_fails<R>(f: impl FnOnce(&mut std::collections::HashMap<String, Vec<std::time::Instant>>) -> R) -> R {
+    let mut g = AUTH_FAILS.lock().unwrap();
+    f(g.get_or_insert_with(Default::default))
+}
+
+fn auth_locked(ip: &str) -> bool {
+    let now = std::time::Instant::now();
+    with_fails(|m| {
+        let e = m.entry(ip.to_string()).or_default();
+        e.retain(|t| now.duration_since(*t) < LOCKOUT_WINDOW);
+        e.len() >= LOCKOUT_LIMIT
+    })
+}
+
+/// Записать неудачу. true = ПЕРЕХОД в lockout (алерт оператору один раз).
+fn auth_record_fail(ip: &str) -> bool {
+    let now = std::time::Instant::now();
+    with_fails(|m| {
+        let e = m.entry(ip.to_string()).or_default();
+        e.retain(|t| now.duration_since(*t) < LOCKOUT_WINDOW);
+        e.push(now);
+        e.len() == LOCKOUT_LIMIT
+    })
+}
+
+fn auth_clear(ip: &str) {
+    with_fails(|m| {
+        m.remove(ip);
+    });
+}
+
+/// NotifyAuthLockout: алерт оператору в notify-чат бота (fire-and-forget,
+/// прямой вызов Telegram API — бот живёт в чужом runtime, teloxide не шарится).
+fn notify_lockout(st: &AppState, ip: &str, lang: Lang) {
+    let sf = load_store(st);
+    let Some(cfg) = sf.settings.as_ref().and_then(|s| s.telegram_bot.clone()) else {
+        return;
+    };
+    let token = crate::model::s(&cfg.token);
+    if !cfg.enabled || token.is_empty() || cfg.notify_chat_id == 0 {
+        return;
+    }
+    let text = crate::bot::fmt_go(t(lang, "Bot auth lockout"), &[ip]);
+    let chat = cfg.notify_chat_id.to_string();
+    let url = format!("https://api.telegram.org/bot{token}/sendMessage");
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build();
+        if let Ok(c) = client {
+            let _ = c.post(&url).form(&[("chat_id", chat), ("text", text)]).send().await;
+        }
+    });
 }
 
 async fn logout(State(st): State<AppState>, jar: CookieJar) -> Response {
@@ -1997,6 +2074,45 @@ fn settings_page_html(sf: &StoreFile, lang: Lang, saved: bool) -> String {
         })
         .unwrap_or((false, true, String::new(), 0));
     let sel = |v: &str, cur: &str| if v == cur { " selected" } else { "" };
+    let keys = settings.map(|x| x.ssh_keys.clone()).unwrap_or_default();
+    let mut key_rows = String::new();
+    for k in keys.iter() {
+        key_rows.push_str(&format!(
+            "<tr><td>{}</td><td><span class=\"badge badge-sm\">{}</span></td><td class=\"font-mono text-xs\">{}</td><td>{}</td>\
+<td><form method=\"post\" action=\"/ui/settings/keys-delete\" class=\"m-0\">\
+<input type=\"hidden\" name=\"id\" value=\"{}\"><button class=\"btn btn-xs btn-error\">✕</button></form></td></tr>",
+            k.name,
+            k.source,
+            k.key_path.as_deref().unwrap_or("(data)"),
+            k.fingerprint.as_deref().unwrap_or("—"),
+            k.id,
+        ));
+    }
+    let keys_section = format!(
+        "<div class=\"card bg-base-200 p-6 mt-4\">\
+<h2 class=\"text-lg mb-2\">{}</h2>\
+<table class=\"table table-sm\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>fingerprint</th><th></th></tr></thead><tbody>{key_rows}</tbody></table>\
+<form method=\"post\" action=\"/ui/settings/keys-add\" class=\"flex flex-col gap-2 mt-2\">\
+<div class=\"grid grid-cols-2 gap-2\">\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<input name=\"name\" class=\"input input-bordered w-full\" required></div>\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<input name=\"key_path\" class=\"input input-bordered w-full\" placeholder=\"C:\\\\Users\\\\...\\\\id_ed25519\"></div>\
+</div>\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<textarea name=\"key_data\" class=\"textarea textarea-bordered w-full font-mono text-xs\" rows=\"4\" placeholder=\"-----BEGIN OPENSSH PRIVATE KEY-----\"></textarea></div>\
+<p class=\"text-sm opacity-70\">{}</p>\
+<button class=\"btn btn-sm\">{}</button></form></div>",
+        t(lang, "settings.ssh_keys"),
+        t(lang, "settings.key_name"),
+        t(lang, "users.protocols"),
+        t(lang, "chains.transport_port"),
+        t(lang, "settings.key_name"),
+        t(lang, "settings.key_path"),
+        t(lang, "settings.key_data"),
+        t(lang, "settings.key_hint"),
+        t(lang, "settings.key_add"),
+    );
     let saved_note = if saved {
         format!("<div class=\"alert alert-success\">{}</div>", t(lang, "settings.saved"))
     } else {
@@ -2025,7 +2141,7 @@ fn settings_page_html(sf: &StoreFile, lang: Lang, saved: bool) -> String {
 <input name=\"bot_notify\" value=\"{}\" class=\"input input-bordered w-full\"></div>\
 <p class=\"text-sm opacity-70\">{}</p>\
 <button class=\"btn btn-primary mt-2\">{}</button>\
-</form>",
+</form>{keys_section}",
         t(lang, "settings.title"),
         t(lang, "settings.language"),
         sel("ru", lang_cur),
@@ -2098,6 +2214,110 @@ async fn settings_save(
         body = format!("<div class=\"alert alert-warning\">{note}</div>{body}");
     }
     Html(layout(lang, &t(lang, "settings.title"), "settings", &body)).into_response()
+}
+
+// ─── SSH-key менеджер (реестр settings.ssh_keys) ─────────────────────────────
+
+/// Fingerprint приватного ключа (PEM-текст): SHA256 публичной половины
+/// (формат TOFU-реестра — crate::ssh::fingerprint_sha256).
+fn ssh_key_fingerprint_pem(pem: &str) -> Result<String, String> {
+    let kp = russh_keys::decode_secret_key(pem, None).map_err(|e| format!("ключ не парсится: {e}"))?;
+    let pk = kp
+        .clone_public_key()
+        .map_err(|e| format!("публичная половина: {e}"))?;
+    Ok(format!("SHA256:{}", pk.fingerprint()))
+}
+
+/// Fingerprint ключа-файла (key_path): файл существует и парсится.
+fn ssh_key_fingerprint_path(path: &str) -> Result<String, String> {
+    let kp = russh_keys::load_secret_key(std::path::Path::new(path), None)
+        .map_err(|e| format!("файл ключа не парсится: {e}"))?;
+    let pk = kp
+        .clone_public_key()
+        .map_err(|e| format!("публичная половина: {e}"))?;
+    Ok(format!("SHA256:{}", pk.fingerprint()))
+}
+
+#[derive(Deserialize)]
+pub struct SshKeyForm {
+    pub name: String,
+    pub key_path: String,
+    pub key_data: String,
+}
+
+async fn settings_keys_add(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    Form(f): Form<SshKeyForm>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let mut sf = load_store(&st);
+    let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    let fp = if !f.key_data.trim().is_empty() {
+        ssh_key_fingerprint_pem(f.key_data.trim())
+    } else if !f.key_path.trim().is_empty() {
+        ssh_key_fingerprint_path(f.key_path.trim())
+    } else {
+        Err(t(lang, "settings.key_need_data").to_string())
+    };
+    let body = match fp {
+        Err(e) => format!("<div class=\"alert alert-error\">{e}</div>{}", settings_page_html(&sf, lang, false)),
+        Ok(fp) => {
+            let entry = crate::model::SshKeyEntry {
+                id: crate::crypto::random_hex(8),
+                name: f.name.trim().to_string(),
+                key_path: (!f.key_path.trim().is_empty()).then(|| f.key_path.trim().to_string()),
+                key_data: (!f.key_data.trim().is_empty()).then(|| f.key_data.trim().to_string()),
+                source: "manual".into(),
+                fingerprint: Some(fp),
+            };
+            let name = entry.name.clone();
+            sf.settings
+                .get_or_insert_with(Default::default)
+                .ssh_keys
+                .0
+                .push(entry);
+            match save_store(&st, &sf) {
+                Ok(()) => format!(
+                    "<div class=\"alert alert-success\">{}: {name}</div>{}",
+                    t(lang, "settings.key_added"),
+                    settings_page_html(&load_store(&st), lang, false)
+                ),
+                Err(e) => format!("<div class=\"alert alert-error\">{e}</div>{}", settings_page_html(&sf, lang, false)),
+            }
+        }
+    };
+    Html(layout(lang, &t(lang, "settings.title"), "settings", &body)).into_response()
+}
+
+async fn settings_keys_delete(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    Form(f): Form<SshKeyDeleteForm>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let mut sf = load_store(&st);
+    let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    if let Some(s) = sf.settings.as_mut() {
+        s.ssh_keys.0.retain(|k| k.id != f.id);
+    }
+    let _ = save_store(&st, &sf);
+    Html(layout(
+        lang,
+        &t(lang, "settings.title"),
+        "settings",
+        &settings_page_html(&load_store(&st), lang, false),
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SshKeyDeleteForm {
+    pub id: String,
 }
 
 async fn users_page(State(st): State<AppState>, jar: CookieJar) -> Response {    authed(&st, &jar, Html({
@@ -2552,6 +2772,41 @@ mod tests {
     }
 
     #[test]
+    fn auth_limiter_locks_after_five() {
+        let ip = format!("203.0.113.{}", crate::crypto::random_hex(4));
+        auth_clear(&ip);
+        for _ in 0..4 {
+            assert!(!auth_record_fail(&ip), "до 5-й неудачи без lockout");
+            assert!(!auth_locked(&ip));
+        }
+        assert!(auth_record_fail(&ip), "5-й фейл — переход в lockout");
+        assert!(auth_locked(&ip), "IP заблокирован");
+        // успех сбрасывает
+        auth_clear(&ip);
+        assert!(!auth_locked(&ip));
+    }
+
+    #[test]
+    fn ssh_key_fingerprint_pem_and_path() {
+        let kp = russh_keys::key::KeyPair::generate_ed25519();
+        let mut buf = Vec::new();
+        russh_keys::encode_pkcs8_pem(&kp, &mut buf).unwrap();
+        let pem = String::from_utf8(buf).unwrap();
+        let fp = ssh_key_fingerprint_pem(&pem).unwrap();
+        assert!(fp.starts_with("SHA256:") && fp.len() >= 40, "OpenSSH SHA256 fingerprint");
+        // тот же ключ из файла → тот же fingerprint
+        let dir = std::env::temp_dir().join(format!("ab-key-test-{}", crate::crypto::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("test_ed25519");
+        std::fs::write(&p, &pem).unwrap();
+        let fp2 = ssh_key_fingerprint_path(p.to_str().unwrap()).unwrap();
+        assert_eq!(fp, fp2, "PEM и файл — один ключ");
+        let _ = std::fs::remove_dir_all(&dir);
+        // мусор — громкий отказ
+        assert!(ssh_key_fingerprint_pem("not a key").is_err());
+    }
+
+    #[test]
     fn settings_page_renders_form() {
         let sf = sf_with_bot();
         let html = settings_page_html(&sf, crate::i18n::Lang("ru"), true);
@@ -2559,6 +2814,21 @@ mod tests {
         assert!(html.contains("name=\"language\""));
         assert!(html.contains("name=\"bot_admin\""));
         assert!(html.contains("value=\"1\""), "админы подставлены");
+        // SSH-key менеджер в форме
+        assert!(html.contains("settings/keys-add"), "форма добавления ключа");
+        assert!(html.contains("name=\"key_data\""), "PEM-textarea");
+        let mut sf2 = sf_with_bot();
+        sf2.settings.as_mut().unwrap().ssh_keys.0.push(crate::model::SshKeyEntry {
+            id: "k1".into(),
+            name: "test-key".into(),
+            key_path: Some("C:\\keys\\id_ed25519".into()),
+            source: "manual".into(),
+            fingerprint: Some("SHA256:AAAA".into()),
+            ..Default::default()
+        });
+        let html2 = settings_page_html(&sf2, crate::i18n::Lang("ru"), false);
+        assert!(html2.contains("test-key") && html2.contains("SHA256:AAAA"), "ключ в реестре");
+        assert!(html2.contains("settings/keys-delete"), "кнопка удаления");
     }
 
     #[test]

@@ -184,7 +184,8 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             sessions: Arc::new(Mutex::new(HashSet::new())),
             write_lock: write_lock.clone(),
             listen_addr: addr.clone(),
-        }),
+        })
+        .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await?;
     Ok(())

@@ -85,6 +85,7 @@ dependencies = [
  "libc",
  "rand 0.8.8",
  "rcgen",
+ "reqwest",
  "rusqlite",
  "russh",
  "russh-keys",

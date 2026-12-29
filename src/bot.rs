@@ -66,7 +66,7 @@ fn fmt_human(d: OffsetDateTime) -> String {
 /// Sprintf-подобная подстановка: каждый %s/%d/%q заменяется очередным
 /// аргументом (%q получает уже закавыченный аргумент). Плейсхолдеры в Go-
 /// строках i18n ("%d", "%s") подставляются по порядку.
-fn fmt_go(template: &str, args: &[&str]) -> String {
+pub fn fmt_go(template: &str, args: &[&str]) -> String {
     let mut out = template.to_string();
     for a in args {
         if let Some(pos) = out.find('%') {
