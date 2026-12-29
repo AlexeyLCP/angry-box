@@ -172,7 +172,11 @@ Naive+Mieru.
     КОСМЕТИКА ГОТОВА (668e20e): hx-boost на body (SPA-навигация без reload,
     HTMX уже в head), кнопка «Инспектировать» на ноде → adopted-карточки
     (found-объекты + adopted-кандидат + панель + знания в стор).
-    ДОРОЖНАЯ КАРТА v2 ЗАКРЫТА — все срезы сделаны. Дальше — входы оператора:
+    AWG3 HPK ГОТОВ (987f254): sing-box на нодах поддерживает HPK (live-проба
+    sing-box check), материал один раз на v3-инбаунд (HPK hex/CPM/RAT),
+    endpoint hex→base64 + S1-S4>=12, клиентский .conf HPK в hex + ТЕ ЖЕ S.
+    LIVE: v3+HPK принят sing-box n1. ДОРОЖНАЯ КАРТА v2 ЗАКРЫТА ПОЛНОСТЬЮ —
+    включая AWG3. Дальше — входы оператора:
     SELF-INSTALL (п.4) ГОТОВ: ssh install-self (headless-инстанс: systemd
     unit angry-box.service, store /var/lib/angry-box, тарболл релиза со
     стабильными именами angry-box-v2-linux-<arch>.tar.gz + sha256
