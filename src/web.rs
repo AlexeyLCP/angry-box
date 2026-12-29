@@ -1377,13 +1377,18 @@ fn chains_list_html(sf: &StoreFile, lang: Lang) -> String {
 <div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
 <select name=\"transport\" class=\"select select-bordered w-full\">\
 <option value=\"reality\">reality</option><option value=\"xhttp\">xhttp</option>\
-</select></div>\
+<option value=\"awg\">awg</option></select></div>\
 <div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
 <select name=\"strategy\" class=\"select select-bordered w-full\">{strategy_opts}</select></div>\
 </div>\
 <div class=\"grid grid-cols-2 gap-2\">\
 <div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<select name=\"user_protocol\" class=\"select select-bordered w-full\">\
+<option value=\"vless-reality\">vless-reality</option><option value=\"awg\">awg</option></select></div>\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
 <input name=\"user_port\" value=\"0\" class=\"input input-bordered w-full\"></div>\
+</div>\
+<div class=\"grid grid-cols-2 gap-2\">\
 <div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
 <input name=\"transport_port\" value=\"0\" class=\"input input-bordered w-full\"></div>\
 </div>\
@@ -1395,6 +1400,7 @@ fn chains_list_html(sf: &StoreFile, lang: Lang) -> String {
         t(lang, "chains.nodes"),
         t(lang, "chains.transport"),
         t(lang, "chains.strategy"),
+        t(lang, "chains.user_protocol"),
         t(lang, "chains.entry_port"),
         t(lang, "chains.transport_port"),
         t(lang, "chains.create"),
@@ -1431,13 +1437,15 @@ async fn chains_create(
         .map(|(_, v)| v.clone())
         .collect();
     let transport = get1("transport").unwrap_or_default();
+    let user_protocol =
+        get1("user_protocol").unwrap_or_else(|| crate::model::USER_PROTOCOL_VLESS_REALITY.into());
     let strategy = get1("strategy").unwrap_or_else(|| crate::model::STRATEGY_FALLBACK.into());
     let user_port: i32 = get1("user_port").and_then(|p| p.trim().parse().ok()).unwrap_or(0);
     let transport_port: i32 = get1("transport_port").and_then(|p| p.trim().parse().ok()).unwrap_or(0);
 
     let mut sf = load_store(&st);
     let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
-    let body = match crate::chains::validate_chain_create(&name, &transport, crate::model::USER_PROTOCOL_VLESS_REALITY, &sf.chains, node_ids.len()) {
+    let body = match crate::chains::validate_chain_create(&name, &transport, &user_protocol, &sf.chains, node_ids.len()) {
         Err(e) => format!("<div class=\"alert alert-error\">{e}</div>{}", chains_list_html(&sf, lang)),
         Ok(()) => {
             let nodes: Vec<crate::model::ChainNode> = node_ids
@@ -1457,7 +1465,7 @@ async fn chains_create(
                 nodes: List(nodes),
                 strategy: strategy.clone(),
                 transport: Some(transport.clone()),
-                user_protocol: Some(crate::model::USER_PROTOCOL_VLESS_REALITY.into()),
+                user_protocol: Some(user_protocol.clone()),
                 user_entry_port: user_port,
                 ..Default::default()
             };
@@ -1522,7 +1530,7 @@ async fn chain_detail(
                 }
                 format!(
                     "<h1 class=\"text-2xl mb-2\">{name}</h1>\
-<p class=\"mb-4 opacity-70\">{} · {} {}</p>\
+<p class=\"mb-4 opacity-70\">{} · {} {} · {} {}</p>\
 <h2 class=\"text-lg mt-4 mb-2\">{}</h2>{topo_table}\
 <h2 class=\"text-lg mt-4 mb-2\">{}</h2>\
 <form method=\"post\" action=\"/ui/chains/{name}/users\">{user_rows}\
@@ -1536,6 +1544,8 @@ async fn chain_detail(
                     c.transport.as_deref().unwrap_or("—"),
                     t(lang, "chains.strategy"),
                     c.strategy,
+                    t(lang, "chains.user_protocol"),
+                    c.user_protocol.as_deref().unwrap_or(crate::model::USER_PROTOCOL_VLESS_REALITY),
                     t(lang, "chains.topology"),
                     t(lang, "chains.users"),
                     t(lang, "common.save"),
@@ -1583,8 +1593,8 @@ async fn chain_delete(
     Redirect::to("/ui/chains").into_response()
 }
 
-/// Деплой цепи: для каждой ноды render_chain_node → push_config
-/// (backup → upload → check → restart → probe). Стоп на первом фейле,
+/// Деплой цепи: для каждой ноды merged-конфиг (standalone + проводка цепи) →
+/// push (backup → upload → check → restart → probe). Стоп на первом фейле,
 /// отчёт по нодам (правило #6).
 async fn chain_deploy(
     State(st): State<AppState>,
@@ -1598,18 +1608,36 @@ async fn chain_deploy(
     let lang = normalize(&sf.lock().unwrap().settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
 
     let deploy_result: Result<Vec<String>, String> = async {
+        // Self-heal при деплое (Go ApplyChain): материал цепи + AWG-креды
+        // юзеров генерируются/дозаполняются ОДИН раз и персистятся (Rule 5).
         let (chain, users) = {
-            let sf = sf.lock().unwrap();
-            let chain = sf
+            let mut g = sf.lock().unwrap();
+            let idx = g
                 .chains
                 .iter()
-                .find(|c| c.name == name)
-                .cloned()
+                .position(|c| c.name == name)
                 .ok_or_else(|| format!("chain {name}: not found"))?;
-            let users = crate::chains::chain_users(&sf, &name)
+            let is_awg = g.chains[idx].user_protocol.as_deref() == Some(crate::model::USER_PROTOCOL_AWG);
+            if is_awg {
+                let taken = crate::usersvc::taken_awg_addresses(&g);
+                for u in g.users.0.iter_mut() {
+                    if !u.chain_names.iter().any(|c| *c == name) {
+                        continue;
+                    }
+                    if !u.protocols.iter().any(|p| p == "awg") {
+                        u.protocols.0.push("awg".into());
+                    }
+                    crate::usersvc::ensure_user_creds(u);
+                    crate::usersvc::ensure_user_awg_address(u, &taken, "");
+                }
+            }
+            crate::chains::ensure_chain_material(&mut g.chains[idx]);
+            let chain = g.chains[idx].clone();
+            let users = crate::chains::chain_users(&g, &name)
                 .into_iter()
                 .cloned()
                 .collect::<Vec<_>>();
+            let _ = save_store(&st, &g);
             Ok::<_, String>((chain, users))
         }?;
         let keys = sf
@@ -1622,6 +1650,16 @@ async fn chain_deploy(
         let gate_sf = sf.clone();
         let mut report = Vec::new();
         let transport = chain.transport.clone().unwrap_or_default();
+        let user_proto = chain
+            .user_protocol
+            .as_deref()
+            .unwrap_or(crate::model::USER_PROTOCOL_VLESS_REALITY)
+            .to_string();
+        let awg_users = users.iter().collect::<Vec<_>>();
+        let users_all = {
+            let g = sf.lock().unwrap();
+            g.users.0.clone()
+        };
         for (i, node) in chain.nodes.0.iter().enumerate() {
             let cred = crate::ssh::resolve_credential(&node.key_path, &keys)
                 .map_err(|e| format!("node {}: {e}", node.id))?;
@@ -1633,21 +1671,40 @@ async fn chain_deploy(
             )
             .await
             .map_err(|e| format!("node {}: {e}", node.id))?;
-            // п.7: users[] — юзеры цепи (entry); transports без юзеров
-            let cfg = crate::chains::render_chain_node(
-                &chain.name,
-                &chain.nodes.0,
+            // п.7: users[] — юзеры цепи (entry); transports без юзеров.
+            // merged-конфиг ноды: standalone-инбаунды (mieres и пр.) + проводка
+            // цепи одним конфигом (Go buildMergedNodeConfig) — деплой цепи не
+            // затирает существующие сервисы ноды.
+            let node_info = {
+                let g = sf.lock().unwrap();
+                g.node_infos
+                    .iter()
+                    .find(|n| n.host.id == node.id)
+                    .cloned()
+            };
+            let (merged, awg_files, warns) = crate::chains::prepare_chain_node_deploy(
+                &chain,
                 i,
-                &transport,
-                Some(&users.iter().collect::<Vec<_>>()),
-                chain.user_entry_port,
+                &user_proto,
+                &awg_users,
+                &users_all,
+                node_info,
             )
-            .map_err(|e| format!("node {}: render: {e}", node.id))?;
-            let content = serde_json::to_string_pretty(&cfg)
+            .map_err(|e| format!("node {}: {e}", node.id))?;
+            for w in warns {
+                report.push(format!("{}: предупреждение — {w}", node.id));
+            }
+            let content = serde_json::to_string_pretty(&merged)
                 .map_err(|e| format!("node {}: {e}", node.id))?;
-            crate::applier::push_config(&mut client, &content, false)
-                .await
-                .map_err(|e| format!("node {}: {e}", node.id))?;
+            // AWG-цепь на entry: kernel awg0.conf (multi-peer юзеры) рядом с
+            // sing-box конфигом — push с бэкапом/rollback обеих прослоек.
+            let deploy_res = if !awg_files.is_empty() {
+                crate::applier::push_config_with_awg(&mut client, &content, &awg_files, false)
+                    .await
+            } else {
+                crate::applier::push_config(&mut client, &content, false).await
+            };
+            deploy_res.map_err(|e| format!("node {}: {e}", node.id))?;
             client.close().await;
             report.push(format!("{} ({}): ок", node.id, node.addr));
         }
@@ -2001,9 +2058,31 @@ async fn user_links(
                 } else {
                     format!("<table class=\"table\"><tbody>{rows}</tbody></table>")
                 };
+                // AWG-цепи юзера: клиентский .conf через kernel awg0 entry
+                // (цепь = проводка, п.7; материал персистентен — Rule 5).
+                let mut chain_confs = String::new();
+                for c in sf.chains.iter() {
+                    if c.user_protocol.as_deref() != Some(crate::model::USER_PROTOCOL_AWG)
+                        || !u.chain_names.iter().any(|cn| *cn == c.name)
+                    {
+                        continue;
+                    }
+                    chain_confs.push_str(&format!(
+                        "<h2 class=\"text-lg mt-4 mb-2\">{} ({})</h2>",
+                        c.name,
+                        t(lang, "chains.deploy"),
+                    ));
+                    match crate::chains::chain_awg_client_conf(c, u) {
+                        Ok(conf) => chain_confs.push_str(&format!(
+                            "<pre class=\"font-mono text-xs whitespace-pre-wrap\">{conf}</pre>"
+                        )),
+                        Err(e) => chain_confs
+                            .push_str(&format!("<div class=\"alert alert-error\">awg chain conf: {e}</div>")),
+                    }
+                }
                 format!(
                     "<h1 class=\"text-2xl mb-2\">{}: {}</h1>\
-<p class=\"mb-4 opacity-70\">{}: {}</p>{table}",
+<p class=\"mb-4 opacity-70\">{}: {}</p>{table}{chain_confs}",
                     t(lang, "users.links"),
                     u.name,
                     t(lang, "users.status"),

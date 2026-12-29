@@ -103,6 +103,7 @@ pub fn t<'a>(lang: Lang, key: &'a str) -> &'a str {
         ("chains.nodes", "Ноды", "Nodes"),
         ("chains.transport", "Транспорт", "Transport"),
         ("chains.strategy", "Стратегия", "Strategy"),
+        ("chains.user_protocol", "Юзер-протокол", "User protocol"),
         ("chains.entry_port", "Порт юзер-входа (0 = 8443)", "User entry port (0 = 8443)"),
         ("chains.transport_port", "Порт транспорта (0 = 443)", "Transport port (0 = 443)"),
         ("chains.users", "Клиенты цепи", "Chain clients"),

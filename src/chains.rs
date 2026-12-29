@@ -275,6 +275,7 @@ pub fn render_chain_node(
     nodes: &[ChainNode],
     index: usize,
     transport: &str,
+    user_protocol: &str,
     chain_users: Option<&[&User]>,
     entry_port: i32,
 ) -> Result<crate::singbox::SingboxConfig, String> {
@@ -283,9 +284,12 @@ pub fn render_chain_node(
     let mut endpoints: Vec<Value> = Vec::new();
     let mut outbounds: Vec<Value> = vec![json!({"type": "direct", "tag": "direct-out"})];
     let mut final_out = "direct-out".to_string();
+    // AWG-цепь: юзеры приходят через kernel awg0 (awg-quick) — sing-box
+    // рендерит только TUN-overlay, трафик уходит в транспортный аутбаунд.
+    let awg_entry = index == 0 && user_protocol == crate::model::USER_PROTOCOL_AWG;
 
     // Вход юзера (entry) — VLESS-цепи; AWG-цепи: kernel awg0 + TUN на ноде.
-    if index == 0 {
+    if index == 0 && !awg_entry {
         if let Some(users) = chain_users {
             let port = if entry_port > 0 { entry_port } else { 8443 };
             let tag = format!("chain-{chain_name}-entry");
@@ -387,6 +391,29 @@ pub fn render_chain_node(
         }
     }
 
+    // AWG-entry: TUN-overlay (kernel awg0 владеет юзерским трафиком; rules
+    // стирят tun-in → транспортный аутбаунд/выход).
+    let mut rules = Vec::new();
+    if awg_entry {
+        let (tun_in, tun_out, tun_rules) = crate::singbox::build_awg_tun_overlay(
+            crate::singbox::AwgTunOverlayParams {
+                include_interfaces: vec!["awg0".into()],
+                exit_interfaces: vec![],
+                balancer_tag: "",
+                forward_outbound: &final_out.clone(),
+                auto_redirect: None,
+            },
+        );
+        inbounds.extend(tun_in);
+        outbounds.extend(tun_out);
+        rules.extend(tun_rules);
+    } else {
+        rules.push(crate::singbox::RouteRuleEntry {
+            action: Some("sniff".into()),
+            ..Default::default()
+        });
+    }
+
     Ok(crate::singbox::SingboxConfig {
         log: Some(crate::singbox::LogOptions {
             level: "info".into(),
@@ -396,16 +423,111 @@ pub fn render_chain_node(
         inbounds,
         outbounds,
         route: Some(crate::singbox::RoutingSection {
-            rules: vec![crate::singbox::RouteRuleEntry {
-                action: Some("sniff".into()),
-                ..Default::default()
-            }],
+            rules,
             final_: Some(final_out),
             auto_detect_interface: Some(true),
             ..Default::default()
         }),
         ..Default::default()
     })
+}
+
+/// Слияние standalone-материала ноды (generate_merged_node) с проводкой цепи
+/// (render_chain_node) — Go buildMergedNodeConfig: ОДИН конфиг на ноду.
+/// Дубли тегов пропускаются (direct-out есть в обоих); route-правила и final —
+/// от цепи (транзитный трафик ноды, включая standalone-инбаунды, идёт по
+/// проводке — тот же контракт, что у Go TUN-overlay с forward_outbound).
+pub fn merge_chain_into_base(
+    base: &mut crate::singbox::SingboxConfig,
+    chain: crate::singbox::SingboxConfig,
+) {
+    let tag = |v: &Value| -> String {
+        v.get("tag").and_then(|t| t.as_str()).unwrap_or("").to_string()
+    };
+    for ib in chain.inbounds {
+        let t = tag(&ib);
+        if !t.is_empty()
+            && base.inbounds.iter().any(|b| tag(b) == t)
+        {
+            continue;
+        }
+        base.inbounds.push(ib);
+    }
+    base.endpoints.extend(chain.endpoints);
+    for ob in chain.outbounds {
+        let t = tag(&ob);
+        if !t.is_empty() && base.outbounds.iter().any(|b| tag(b) == t) {
+            continue;
+        }
+        base.outbounds.push(ob);
+    }
+    if let Some(cr) = chain.route {
+        let br = base.route.get_or_insert_with(Default::default);
+        br.rules = cr.rules;
+        br.final_ = cr.final_;
+        br.auto_detect_interface = cr.auto_detect_interface.or(br.auto_detect_interface);
+    }
+}
+
+/// Подготовка деплоя цепи на одну ноду: merged-конфиг (standalone-инбаунды
+/// ноды + проводка цепи), kernel AWG-confs (AWG-entry) и предупреждения.
+/// Чистая функция — используется chain_deploy (UI) и живым тестом.
+pub fn prepare_chain_node_deploy(
+    chain: &Chain,
+    index: usize,
+    user_protocol: &str,
+    chain_users: &[&User],
+    users_all: &[User],
+    node_info: Option<crate::model::NodeInfo>,
+) -> Result<
+    (
+        crate::singbox::SingboxConfig,
+        Vec<crate::applier::AwgConfFile>,
+        Vec<String>,
+    ),
+    String,
+> {
+    let transport = chain.transport.as_deref().unwrap_or("reality");
+    let mut warns = Vec::new();
+    let chain_cfg = render_chain_node(
+        &chain.name,
+        &chain.nodes.0,
+        index,
+        transport,
+        user_protocol,
+        Some(chain_users),
+        chain.user_entry_port,
+    )?;
+    let awg_entry = index == 0 && user_protocol == crate::model::USER_PROTOCOL_AWG;
+    let mut awg_files = Vec::new();
+    if awg_entry {
+        let entry = chain.nodes.0.get(index).ok_or("node index out of range")?;
+        awg_files.push(chain_entry_awg_conf(chain, entry, chain_users)?);
+    }
+    let merged = match node_info {
+        None => chain_cfg,
+        Some(mut ni) => {
+            // awg0 у ноды один (Go #10): AWG chain-entry владеет им —
+            // standalone AWG-инбаунды пропускаются с предупреждением
+            if awg_entry && ni.inbounds.iter().any(|ib| ib.protocol == "awg") {
+                ni.inbounds.0.retain(|ib| ib.protocol != "awg");
+                warns.push(
+                    "standalone AWG-инбаунды пропущены (awg0 у цепи; верни apply-merged после снятия цепи)"
+                        .into(),
+                );
+            }
+            let mut base = crate::singbox::generate_merged_node(
+                &ni,
+                users_all,
+                &[],
+                &crate::singbox::RoutingPlan::default(),
+                "",
+            )?;
+            merge_chain_into_base(&mut base, chain_cfg);
+            base
+        }
+    };
+    Ok((merged, awg_files, warns))
 }
 
 /// effectiveGroupStrategy: пусто/неизвестно → fallback (round-robin, prod).
@@ -460,26 +582,166 @@ pub fn chain_topology(chain: &Chain) -> Vec<(String, &'static str, String, Strin
 /// клиенты никогда не переконфигурируются на редеплое). Заполняет missing:
 /// transit_uuid/priv_key/short_id для каждой ноды цепи.
 pub fn ensure_chain_material(chain: &mut Chain) {
-    for n in chain.nodes.0.iter_mut() {
-        if s(&n.transit_uuid).is_empty() {
-            n.transit_uuid = Some(crate::crypto::uuid4());
+    let is_awg_transport = chain.transport.as_deref() == Some(crate::model::TRANSPORT_AWG);
+    let is_awg_users = chain.user_protocol.as_deref() == Some(crate::model::USER_PROTOCOL_AWG);
+    let n = chain.all_nodes().len();
+    chain.each_node(|i, n_| {
+        if s(&n_.transit_uuid).is_empty() {
+            n_.transit_uuid = Some(crate::crypto::uuid4());
         }
-        if s(&n.transit_priv_key).is_empty() {
-            n.transit_priv_key = Some(crate::crypto::wg_keypair().0);
+        if s(&n_.transit_priv_key).is_empty() {
+            n_.transit_priv_key = Some(crate::crypto::wg_keypair().0);
         }
-        if s(&n.transit_short_id).is_empty() {
-            n.transit_short_id = Some(crate::crypto::random_hex(4));
+        if s(&n_.transit_short_id).is_empty() {
+            n_.transit_short_id = Some(crate::crypto::random_hex(4));
+        }
+        // AWG inter-node transport (Rule 5): серверная пара у транзита (i>0),
+        // клиентская у ноды с аутбаундом (i<n-1). Ключи StdEncoding — их читают
+        // и sing-box endpoint-ы, и kernel confs. Внутренний IP и source-port —
+        // детерминированные по индексу (NAT'нутые VPS: фикс. порт переживает
+        // re-handshake).
+        if is_awg_transport {
+            if i > 0 && s(&n_.transit_awg_server_priv).is_empty() {
+                let (priv_b64, pub_b64) = crate::crypto::wg_keypair_std();
+                n_.transit_awg_server_priv = Some(priv_b64);
+                n_.transit_awg_server_pub = Some(pub_b64);
+            }
+            if i + 1 < n && s(&n_.transit_awg_client_priv).is_empty() {
+                let (priv_b64, pub_b64) = crate::crypto::wg_keypair_std();
+                n_.transit_awg_client_priv = Some(priv_b64);
+                n_.transit_awg_client_pub = Some(pub_b64);
+                n_.transit_awg_address = Some(format!("10.9.0.{}/32", i + 2));
+                n_.transit_awg_client_port = 51820 + i as i32 + 1;
+            }
+        }
+    });
+    // Материал AWG user-entry (Rule 5): серверная пара (StdEncoding — форма
+    // awg-quick) + сид phenomenonRT (детерминированные Jc/S/H, сервер=клиент).
+    if is_awg_users {
+        if s(&chain.awg_entry_server_priv).is_empty() {
+            let (priv_b64, pub_b64) = crate::crypto::wg_keypair_std();
+            chain.awg_entry_server_priv = Some(priv_b64);
+            chain.awg_entry_server_pub = Some(pub_b64);
+        }
+        if s(&chain.awg_seed).is_empty() {
+            chain.awg_seed = Some(crate::crypto::random_hex(8));
         }
     }
 }
 
-/// Юзеры цепи: chain_names содержит имя цепи И есть vless-креды (п.7:
-/// цепь = проводка; доступ юзера — присвоение имени цепи).
+/// Обфускация AWG-цепи из сида (закон п.8): одинаковая для серверного awg0.conf
+/// и клиентских .conf — редеплой не переконфигурирует клиентов.
+fn chain_awg_amnezia(
+    chain: &Chain,
+    node_ip: &str,
+    port: i32,
+) -> Result<crate::awg::AmneziaOptions, String> {
+    let (profile, mode) =
+        crate::awg::parse_preset_spec(chain.obfuscation_profile.as_deref().unwrap_or(""));
+    let params = crate::presets::generate(crate::presets::PresetOpts {
+        profile,
+        awg_version: 2,
+        mode,
+        mtu: 1420,
+        ip: node_ip.to_string(),
+        port: port.max(0) as u32,
+        seed: s(&chain.awg_seed).to_string(),
+        header_key: None,
+    })?;
+    Ok(crate::presets::to_amnezia_options(&params))
+}
+
+/// Kernel awg0.conf AWG-цепи (entry): один [Peer] на юзера с AWG-кредами
+/// (multi-peer awg0), серверная пара + сид цепи, TUN-overlay FORWARD-правила.
+/// Порт renderChainEntryAWG0Conf (v2-вариант: материал на Chain, не на
+/// материализованном инбаунде — Rust-цепи плоские).
+pub fn chain_entry_awg_conf(
+    chain: &Chain,
+    entry: &ChainNode,
+    users: &[&User],
+) -> Result<crate::applier::AwgConfFile, String> {
+    if s(&chain.awg_entry_server_priv).is_empty() {
+        return Err(format!("цепь \"{}\": нет AWG-материала (ensure_chain_material)", chain.name));
+    }
+    let host = extract_host(&entry.addr);
+    let port = if chain.user_entry_port > 0 { chain.user_entry_port } else { 8443 };
+    let amnezia = chain_awg_amnezia(chain, &host, port)?;
+    let peers: Vec<crate::awg::AwgServerPeer> = users
+        .iter()
+        .filter(|u| !s(&u.awg_public_key).is_empty() && !s(&u.awg_address).is_empty())
+        .map(|u| crate::awg::AwgServerPeer {
+            public_key: s(&u.awg_public_key).to_string(),
+            allowed_ips: s(&u.awg_address).to_string(),
+            preshared_key: s(&u.awg_preshared_key).to_string(),
+        })
+        .collect();
+    let content = crate::awg::render_server_awg_conf(crate::awg::AwgServerConfParams {
+        server_private_key: s(&chain.awg_entry_server_priv).to_string(),
+        listen_port: port,
+        tunnel_address: "10.8.0.1/24".into(),
+        mtu: 1420,
+        amnezia: Some(&amnezia),
+        awg_version: "2".into(),
+        awg3: None,
+        peers,
+        tun_interface: crate::singbox::TUN_INTERFACE_NAME.into(),
+        interface_name: "awg0".into(),
+    });
+    Ok(crate::applier::AwgConfFile {
+        path: format!("{}/awg0.conf", crate::applier::AWG_CONF_DIR),
+        service: "awg-quick@awg0".into(),
+        content,
+    })
+}
+
+/// Клиентский .conf юзера через AWG-цепь (копируемый в AmneziaWG-приложение):
+/// креды юзера (Std), серверная пара + сид цепи. Порт RenderClientAWGConf
+/// (flat v2: entry — первая нода, ChainExit-пинов нет).
+pub fn chain_awg_client_conf(chain: &Chain, user: &User) -> Result<String, String> {
+    if chain.user_protocol.as_deref() != Some(crate::model::USER_PROTOCOL_AWG) {
+        return Err(format!("цепь \"{}\": юзер-протокол не awg", chain.name));
+    }
+    let entry = chain
+        .all_nodes()
+        .first()
+        .cloned()
+        .ok_or_else(|| format!("цепь \"{}\": нет entry-ноды", chain.name))?;
+    let host = extract_host(&entry.addr);
+    let port = if chain.user_entry_port > 0 { chain.user_entry_port } else { 8443 };
+    let amnezia = chain_awg_amnezia(chain, &host, port)?;
+    Ok(crate::awg::render_client_awg_conf(crate::awg::ClientAwgConfParams {
+        host,
+        port,
+        client_priv: s(&user.awg_private_key).to_string(),
+        server_pub: s(&chain.awg_entry_server_pub).to_string(),
+        address: s(&user.awg_address).to_string(),
+        amnezia: Some(&amnezia),
+        material: None,
+        version: "2".into(),
+        psk: s(&user.awg_preshared_key).to_string(),
+    }))
+}
+
+/// Юзеры цепи: chain_names содержит имя цепи И есть креды её юзер-протокола
+/// (п.7: цепь = проводка; доступ юзера — присвоение имени цепи). AWG-цепи —
+/// юзеры с AWG-кредами, остальные — vless.
 pub fn chain_users<'a>(sf: &'a crate::model::StoreFile, chain_name: &str) -> Vec<&'a User> {
+    let awg = sf
+        .chains
+        .iter()
+        .find(|c| c.name == chain_name)
+        .and_then(|c| c.user_protocol.clone())
+        .as_deref()
+        == Some(crate::model::USER_PROTOCOL_AWG);
     sf.users
         .iter()
         .filter(|u| {
-            !s(&u.vless_uuid).is_empty() && u.chain_names.iter().any(|c| c == chain_name)
+            let cred_ok = if awg {
+                !s(&u.awg_public_key).is_empty() && !s(&u.awg_address).is_empty()
+            } else {
+                !s(&u.vless_uuid).is_empty()
+            };
+            cred_ok && u.chain_names.iter().any(|c| c == chain_name)
         })
         .collect()
 }
@@ -528,9 +790,7 @@ pub fn validate_chain_create(
     }
     match user_protocol {
         crate::model::USER_PROTOCOL_VLESS_REALITY => {}
-        crate::model::USER_PROTOCOL_AWG => {
-            return Err("AWG user-entry — отдельный срез (kernel material pipeline); сейчас: vless-reality".into())
-        }
+        crate::model::USER_PROTOCOL_AWG => {}
         crate::model::USER_PROTOCOL_TUIC => {
             return Err("TUIC заморожен (frozen) — не поддерживается".into())
         }
@@ -538,9 +798,7 @@ pub fn validate_chain_create(
     }
     match transport {
         crate::model::TRANSPORT_REALITY | crate::model::TRANSPORT_XHTTP => {}
-        crate::model::TRANSPORT_AWG => {
-            return Err("AWG inter-node transport — отдельный срез (материал транзита); сейчас: reality/xhttp".into())
-        }
+        crate::model::TRANSPORT_AWG => {}
         crate::model::TRANSPORT_HYSTERIA2 => {
             return Err("Hysteria2 transport заморожен (frozen) — не поддерживается".into())
         }
@@ -640,7 +898,7 @@ mod tests {
     async fn three_node_reality_chain_wiring() {
         let nodes = vec![node("a", "1.1.1.1:22"), node("b", "2.2.2.2:22"), node("c", "3.3.3.3:22")];
         // вход (entry) с пустым списком цепных юзеров (shared UUID only)
-        let entry = render_chain_node("c1", &nodes, 0, "reality", Some(&[]), 0).unwrap();
+        let entry = render_chain_node("c1", &nodes, 0, "reality", "", Some(&[]), 0).unwrap();
         let e = serde_json::to_value(&entry).unwrap();
         assert_eq!(e["inbounds"][0]["tag"], "chain-c1-entry");
         // outbound к b: тег по legacy SNI-label (пустой SNI → safe label "")
@@ -651,7 +909,7 @@ mod tests {
         assert_eq!(e["route"]["final"], obs[1]["tag"]);
 
         // транзит (b): transport-in от a + outbound к c
-        let mid = render_chain_node("c1", &nodes, 1, "reality", None, 0).unwrap();
+        let mid = render_chain_node("c1", &nodes, 1, "reality", "", None, 0).unwrap();
         let m = serde_json::to_value(&mid).unwrap();
         assert_eq!(m["inbounds"][0]["tag"], "chain-c1-transport-in");
         assert_eq!(
@@ -662,7 +920,7 @@ mod tests {
         assert_eq!(mid_out["uuid"], "uuid-c");
 
         // выход (c): только transport-in + direct-out
-        let exit = render_chain_node("c1", &nodes, 2, "reality", None, 0).unwrap();
+        let exit = render_chain_node("c1", &nodes, 2, "reality", "", None, 0).unwrap();
         let x = serde_json::to_value(&exit).unwrap();
         assert_eq!(x["inbounds"].as_array().unwrap().len(), 1);
         assert_eq!(x["outbounds"].as_array().unwrap().len(), 1);
@@ -684,7 +942,7 @@ mod tests {
 
         let nodes = vec![a, b];
         // Клиентская сторона (a): awg endpoint-диал к b + route final на него
-        let cfg = render_chain_node("c1", &nodes, 0, "awg", None, 0).unwrap();
+        let cfg = render_chain_node("c1", &nodes, 0, "awg", "", None, 0).unwrap();
         let j = serde_json::to_value(&cfg).unwrap();
         let ep = &j["endpoints"][0];
         assert_eq!(ep["type"], "awg");
@@ -700,7 +958,7 @@ mod tests {
         assert!(ep.get("jc").is_none(), "amnezia на транзите выключена");
 
         // Серверная сторона (b): transit endpoint, финал = direct-out (выход)
-        let cfg_b = render_chain_node("c1", &nodes, 1, "awg", None, 0).unwrap();
+        let cfg_b = render_chain_node("c1", &nodes, 1, "awg", "", None, 0).unwrap();
         let jb = serde_json::to_value(&cfg_b).unwrap();
         let epb = &jb["endpoints"][0];
         assert_eq!(epb["private_key"], "BSRV");
@@ -716,10 +974,163 @@ mod tests {
     #[test]
     fn hysteria2_frozen_refused_loudly() {
         let nodes = vec![node("a", "1.1.1.1:22"), node("b", "2.2.2.2:22")];
-        let err = render_chain_node("c1", &nodes, 1, "hysteria2", None, 0).unwrap_err();
+        let err = render_chain_node("c1", &nodes, 1, "hysteria2", "", None, 0).unwrap_err();
         assert!(err.contains("frozen"));
-        let err2 = render_chain_node("c1", &nodes, 0, "hysteria2", None, 0).unwrap_err();
+        let err2 = render_chain_node("c1", &nodes, 0, "hysteria2", "", None, 0).unwrap_err();
         assert!(err2.contains("frozen"));
+    }
+
+    // ─── AWG-цепь: материал + kernel awg0.conf + клиентский .conf ────────────
+
+    fn awg_user(id: &str, name: &str, pubk: &str, addr: &str) -> User {
+        User {
+            id: id.into(),
+            name: name.into(),
+            active: true,
+            awg_public_key: Some(pubk.into()),
+            awg_address: Some(addr.into()),
+            chain_names: crate::model::List(vec!["c1".into()]),
+            ..Default::default()
+        }
+    }
+
+    fn awg_chain() -> Chain {
+        Chain {
+            name: "c1".into(),
+            nodes: crate::model::List(vec![node("a", "1.1.1.1:22"), node("b", "2.2.2.2:22")]),
+            strategy: crate::model::STRATEGY_FALLBACK.into(),
+            transport: Some(crate::model::TRANSPORT_AWG.into()),
+            user_protocol: Some(crate::model::USER_PROTOCOL_AWG.into()),
+            user_entry_port: 51841,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn awg_chain_material_idempotent_and_std() {
+        let mut c = awg_chain();
+        ensure_chain_material(&mut c);
+        let entry_priv = s(&c.awg_entry_server_priv).to_string();
+        let seed = s(&c.awg_seed).to_string();
+        assert_eq!(entry_priv.len(), 44, "StdEncoding 32 байта");
+        assert!(entry_priv.ends_with('='));
+        assert_eq!(seed.len(), 16, "random_hex(8)");
+        // AWG-транспорт: серверная пара у транзита (b), клиентская у a
+        assert!(!s(&c.nodes[1].transit_awg_server_priv).is_empty());
+        assert!(!s(&c.nodes[0].transit_awg_client_priv).is_empty());
+        assert_eq!(s(&c.nodes[0].transit_awg_address), "10.9.0.2/32");
+        assert_eq!(c.nodes[0].transit_awg_client_port, 51821);
+        // Rule 5: повторный ensure ничего не меняет
+        ensure_chain_material(&mut c);
+        assert_eq!(s(&c.awg_entry_server_priv), entry_priv);
+        assert_eq!(s(&c.awg_seed), seed);
+    }
+
+    #[test]
+    fn awg_chain_entry_conf_multi_peer() {
+        let mut c = awg_chain();
+        ensure_chain_material(&mut c);
+        let u1 = awg_user("u1", "alice", "PUB1_AAAA=", "10.8.0.2/32");
+        let users = vec![&u1];
+        let f = chain_entry_awg_conf(&c, &c.nodes[0], &users).unwrap();
+        assert_eq!(f.path, "/etc/amnezia/amneziawg/awg0.conf");
+        assert_eq!(f.service, "awg-quick@awg0");
+        // multi-peer: юзер с AWG-кредами; серверная пара цепи; entry-порт
+        assert!(f.content.contains("[Peer]"));
+        assert!(f.content.contains("PublicKey = PUB1_AAAA="));
+        assert!(f.content.contains("AllowedIPs = 10.8.0.2/32"));
+        assert!(f.content.contains(&format!("PrivateKey = {}", s(&c.awg_entry_server_priv))));
+        assert!(f.content.contains("ListenPort = 51841"));
+        // закон п.8: обфускация детерминирована сидом (Jc присутствует);
+        // сервер — responder: CPS I1 не пишутся
+        assert!(f.content.contains("Jc = "));
+        assert!(!f.content.contains("I1 = "));
+        assert!(f.content.contains("sing-box-tun"), "FORWARD-правила TUN-overlay");
+        // юзер без AWG-кредов не попадает в пиры
+        let empty = awg_user("u2", "bob", "", "");
+        let users2 = vec![&empty];
+        let f2 = chain_entry_awg_conf(&c, &c.nodes[0], &users2).unwrap();
+        assert!(!f2.content.contains("[Peer]"), "пиров нет");
+    }
+
+    #[test]
+    fn awg_chain_client_conf_matches_server_material() {
+        let mut c = awg_chain();
+        ensure_chain_material(&mut c);
+        let u = awg_user("u1", "alice", "PUB1_AAAA=", "10.8.0.2/32");
+        let mut u = u;
+        u.awg_private_key = Some("PRIV_AAAA=".into());
+        u.awg_preshared_key = Some("PSK_AAAA=".into());
+        let conf = chain_awg_client_conf(&c, &u).unwrap();
+        assert!(conf.contains("Endpoint = 1.1.1.1:51841"));
+        assert!(conf.contains("PrivateKey = PRIV_AAAA="));
+        assert!(conf.contains(&format!("PublicKey = {}", s(&c.awg_entry_server_pub))));
+        assert!(conf.contains("Address = 10.8.0.2/32"));
+        assert!(conf.contains("PresharedKey = PSK_AAAA="));
+        // сервер и клиент рендерят ОДИНАКОВЫЕ Jc/S/H из одного сида (закон п.8)
+        let srv = chain_entry_awg_conf(&c, &c.nodes[0], &[&u]).unwrap();
+        let amn = |t: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            for line in t.lines() {
+                let k = line.split(" = ").next().unwrap_or("");
+                if matches!(k, "Jc" | "Jmin" | "Jmax" | "S1" | "S2" | "S3" | "S4" | "H1" | "H2" | "H3" | "H4") {
+                    out.push(line.to_string());
+                }
+            }
+            out
+        };
+        assert!(!amn(&srv.content).is_empty());
+        assert_eq!(amn(&srv.content), amn(&conf), "сервер=клиент bit-одинаково");
+        // клиент (инициатор) — с CPS I1-I5
+        assert!(conf.contains("I1 = "));
+        // не-AWG цепь громко отказывается
+        let mut v = awg_chain();
+        v.user_protocol = Some(crate::model::USER_PROTOCOL_VLESS_REALITY.into());
+        assert!(chain_awg_client_conf(&v, &u).is_err());
+    }
+
+    #[test]
+    fn merge_chain_dedupes_and_takes_chain_route() {
+        let mut base = crate::singbox::SingboxConfig {
+            inbounds: vec![json!({"tag": "mieres", "type": "vless"})],
+            outbounds: vec![json!({"tag": "direct-out", "type": "direct"})],
+            ..Default::default()
+        };
+        let nodes = vec![node("a", "1.1.1.1:22"), node("b", "2.2.2.2:22")];
+        // транзит-выход (b): endpoint-in + direct-out, final direct-out
+        let chain_cfg = render_chain_node("c1", &nodes, 1, "awg", "", None, 0).unwrap();
+        merge_chain_into_base(&mut base, chain_cfg);
+        assert_eq!(base.inbounds.len(), 1, "standalone-инбаунд остался");
+        assert_eq!(base.endpoints.len(), 1, "awg-transport endpoint добавлен");
+        let dups = base
+            .outbounds
+            .iter()
+            .filter(|o| o["tag"] == "direct-out")
+            .count();
+        assert_eq!(dups, 1, "direct-out без дубля");
+        assert_eq!(
+            base.route.as_ref().unwrap().final_.as_deref(),
+            Some("direct-out"),
+            "route-финал от цепи"
+        );
+    }
+
+    #[tokio::test]
+    async fn awg_chain_entry_renders_tun_overlay() {
+        let nodes = vec![node("a", "1.1.1.1:22"), node("b", "2.2.2.2:22")];
+        // entry AWG-цепи: БЕЗ vless-инбаунда, TUN-overlay + route на транспорт
+        let cfg = render_chain_node("c1", &nodes, 0, "awg", "awg", None, 0).unwrap();
+        let j = serde_json::to_value(&cfg).unwrap();
+        let inb = j["inbounds"].as_array().unwrap();
+        assert_eq!(inb.len(), 1, "только TUN");
+        assert_eq!(inb[0]["type"], "tun");
+        assert_eq!(inb[0]["include_interface"][0], "awg0");
+        // final = awg-аутбаунд к следующей ноде (см. awg_transport_endpoints)
+        assert!(j["route"]["final"].as_str().unwrap().contains("-awg-b"));
+        // юзер-протокол vless — прежнее поведение (vless-инбаунд, без TUN)
+        let vless = render_chain_node("c1", &nodes, 0, "reality", "vless-reality", Some(&[]), 0).unwrap();
+        let v = serde_json::to_value(&vless).unwrap();
+        assert_eq!(v["inbounds"][0]["tag"], "chain-c1-entry");
     }
 
     #[test]
@@ -818,16 +1229,185 @@ mod tests {
         assert!(validate_chain_create("c2", "reality", "tuic", &existing, 2)
             .unwrap_err()
             .contains("заморожен"));
-        assert!(validate_chain_create("c2", "awg", "vless-reality", &existing, 2)
-            .unwrap_err()
-            .contains("отдельный срез"));
-        assert!(validate_chain_create("c2", "reality", "awg", &existing, 2)
-            .unwrap_err()
-            .contains("отдельный срез"));
+        // AWG user-entry + AWG transport — реализованы (раньше были "отдельный срез")
+        assert!(validate_chain_create("c2", "awg", "vless-reality", &existing, 2).is_ok());
+        assert!(validate_chain_create("c2", "reality", "awg", &existing, 2).is_ok());
+        assert!(validate_chain_create("c2", "awg", "awg", &existing, 2).is_ok());
         assert!(validate_chain_create("c2", "xhttp", "vless-reality", &existing, 2).is_ok());
         assert!(
             validate_chain_create("c2", "reality", "vless-reality", &existing, 1).is_ok(),
             "1 нода валидна (entry-only)"
         );
+    }
+}
+
+// ─── LIVE-тест на реальной ноде (#[ignore]; env ANGRY_LIVE_ADDR/USER/KEY,
+// ANGRY_LIVE_STORE — путь к стору). Запуск:
+//   cargo test chains::live -- --ignored --nocapture
+#[cfg(test)]
+mod live {
+    use super::*;
+    use crate::model::StoreFile;
+    use crate::ssh::{resolve_credential, Prober, SshClient, StoreGate};
+    use std::sync::{Arc, Mutex};
+
+    async fn connect_live() -> (SshClient, StoreFile) {
+        let addr = std::env::var("ANGRY_LIVE_ADDR").expect("ANGRY_LIVE_ADDR");
+        let user = std::env::var("ANGRY_LIVE_USER").unwrap_or_else(|_| "root".into());
+        let key = std::env::var("ANGRY_LIVE_KEY").expect("ANGRY_LIVE_KEY");
+        let store_path = std::env::var("ANGRY_LIVE_STORE").expect("ANGRY_LIVE_STORE");
+        let (sf, _) = crate::store::read_store_typed(std::path::Path::new(&store_path)).unwrap();
+        let keys = sf
+            .settings
+            .as_ref()
+            .map(|st| st.ssh_keys.clone())
+            .unwrap_or_default();
+        let cred = resolve_credential(&key, &keys).unwrap();
+        let client = SshClient::connect(
+            &addr,
+            &user,
+            &cred,
+            Box::new(StoreGate {
+                store: Arc::new(Mutex::new(sf.clone())),
+            }),
+        )
+        .await
+        .unwrap();
+        (client, sf)
+    }
+
+    /// Живой прогон AWG-цепи: entry awg0 (multi-peer юзеры) + merged-конфиг
+    /// (standalone-инбаунды ноды переживают деплой) → restore standalone-
+    /// материала (apply-merged эквивалент). Стор НЕ пишется — цепь на клоне.
+    #[tokio::test]
+    #[ignore]
+    async fn live_awg_chain_e2e() {
+        if std::env::var("ANGRY_LIVE_ADDR").is_err() {
+            eprintln!("SKIP: ANGRY_LIVE_ADDR не задан");
+            return;
+        }
+        let (mut client, sf) = connect_live().await;
+        let node = sf
+            .node_infos
+            .iter()
+            .find(|n| n.host.addr.split(':').next() == Some(std::env::var("ANGRY_LIVE_ADDR").unwrap().as_str()))
+            .expect("live-нода в сторе")
+            .clone();
+        let users_all = sf.users.0.clone();
+
+        // 1. AWG-цепь на клоне (порт entry — открытый 51841)
+        let mut chain = Chain {
+            name: "awg-live".into(),
+            nodes: crate::model::List(vec![ChainNode {
+                id: node.host.id.clone(),
+                addr: node.host.addr.clone(),
+                user: node.host.user.clone(),
+                key_path: node.host.key_path.clone(),
+                ..Default::default()
+            }]),
+            strategy: STRATEGY_FALLBACK.into(),
+            transport: Some(crate::model::TRANSPORT_AWG.into()),
+            user_protocol: Some(crate::model::USER_PROTOCOL_AWG.into()),
+            user_entry_port: 51841,
+            ..Default::default()
+        };
+        ensure_chain_material(&mut chain);
+        assert!(s(&chain.awg_entry_server_priv).ends_with('='), "StdEncoding");
+
+        // 2. юзер цепи с AWG-кредами (дозаполнение на клоне — Rule 5)
+        let mut u = users_all
+            .iter()
+            .find(|x| x.name == "awg-tester")
+            .expect("юзер awg-tester")
+            .clone();
+        if !u.protocols.iter().any(|p| p == "awg") {
+            u.protocols.0.push("awg".into());
+        }
+        crate::usersvc::ensure_user_creds(&mut u);
+        crate::usersvc::ensure_user_awg_address(&mut u, &[], "");
+        let awg_users = vec![&u];
+        println!("юзер цепи: {} (awg {})", u.name, s(&u.awg_address));
+
+        // 3. merged + kernel conf (коллизия awg0 → громкое предупреждение)
+        let (merged, awg_files, warns) =
+            prepare_chain_node_deploy(&chain, 0, "awg", &awg_users, &users_all, Some(node.clone()))
+                .unwrap();
+        for w in &warns {
+            println!("warn: {w}");
+        }
+        assert_eq!(awg_files.len(), 1, "AWG-entry → один kernel conf");
+        let content = serde_json::to_string_pretty(&merged).unwrap();
+
+        // 4. push обеих прослоек (backup → upload → check → restart → probe)
+        let msg = crate::applier::push_config_with_awg(&mut client, &content, &awg_files, false)
+            .await
+            .unwrap();
+        println!("push: {msg}");
+
+        // 5. верификация на ноде
+        let d = std::time::Duration::from_secs(30);
+        let (st, _, _) = client.probe("systemctl is-active awg-quick@awg0", d).await.unwrap();
+        assert_eq!(st.trim(), "active", "awg-quick@awg0 активен");
+        let (peers, _, _) = client
+            .probe("grep -c '\\[Peer\\]' /etc/amnezia/amneziawg/awg0.conf", d)
+            .await
+            .unwrap();
+        assert!(peers.trim().parse::<i32>().unwrap() >= 1, "multi-peer awg0");
+        let (sb, _, _) = client.probe("systemctl is-active sing-box", d).await.unwrap();
+        assert_eq!(sb.trim(), "active", "sing-box активен");
+        let (mieres, _, _) = client
+            .probe("grep -c 20101 /etc/sing-box/config.json", d)
+            .await
+            .unwrap();
+        assert!(mieres.trim().parse::<i32>().unwrap() >= 1, "standalone-инбаунд (mieru 20101) пережил деплой цепи");
+        let (tun, _, _) = client
+            .probe("grep -c sing-box-tun /etc/sing-box/config.json", d)
+            .await
+            .unwrap();
+        assert!(tun.trim().parse::<i32>().unwrap() >= 1, "TUN-overlay в merged-конфиге");
+        // 6. клиентский .conf цепи (сервер=клиент, один сид)
+        let cconf = chain_awg_client_conf(&chain, &u).unwrap();
+        println!("── клиентский .conf цепи ──\n{cconf}");
+
+        // 7. restore: apply-merged эквивалент (standalone AWG-материал из стора)
+        let mut ib = node
+            .inbounds
+            .iter()
+            .find(|ib| ib.protocol == "awg")
+            .expect("AWG-инбаунд в сторе")
+            .clone();
+        crate::awg::ensure_inbound_awg_material(&mut ib).unwrap();
+        let node_ip = node.host.addr.split(':').next().unwrap_or(&node.host.addr);
+        let awg_peers: Vec<&crate::model::User> = users_all
+            .iter()
+            .filter(|x| x.protocols.iter().any(|p| p == "awg"))
+            .collect();
+        let standalone = crate::awg::inbound_server_conf(
+            &ib,
+            node_ip,
+            &awg_peers,
+            "awg0",
+            crate::singbox::TUN_INTERFACE_NAME,
+        )
+        .unwrap();
+        let restore = vec![crate::applier::AwgConfFile {
+            path: format!("{}/awg0.conf", crate::applier::AWG_CONF_DIR),
+            service: "awg-quick@awg0".into(),
+            content: standalone,
+        }];
+        let base = crate::singbox::generate_merged_node(
+            &node,
+            &users_all,
+            &[],
+            &crate::singbox::RoutingPlan::default(),
+            "",
+        )
+        .unwrap();
+        let rc = serde_json::to_string_pretty(&base).unwrap();
+        let rmsg = crate::applier::push_config_with_awg(&mut client, &rc, &restore, false)
+            .await
+            .unwrap();
+        println!("restore: {rmsg}");
+        client.close().await;
     }
 }

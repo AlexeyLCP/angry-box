@@ -699,7 +699,7 @@ mod tests {
 
 // ─── Материал standalone AWG-инбаунда (kernel awg-quick путь) ────────────────
 
-fn parse_preset_spec(spec: &str) -> (crate::presets::Profile, crate::presets::Mode) {
+pub fn parse_preset_spec(spec: &str) -> (crate::presets::Profile, crate::presets::Mode) {
     // Спец в obfuscation: "bedrock"/"java" (Mode фиксирован Balanced до
     // появления выбора в форме — sane default каталога phenomenonRT).
     match spec.trim() {

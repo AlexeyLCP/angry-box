@@ -144,6 +144,10 @@ pub struct Chain {
     pub awg_h2: Option<String>,
     pub awg_h3: Option<String>,
     pub awg_h4: Option<String>,
+    /// v2: сид phenomenonRT-пресета AWG user-entry — параметры (Jc/S/H)
+    /// пересчитываются детерминированно, сервер=клиент. Новое поле — Go его
+    /// игнорирует (serde default, байт-совместимость стора).
+    pub awg_seed: Option<String>,
 
     pub tuic_entry_user_uuid: Option<String>,
     pub tuic_entry_user_password: Option<String>,
