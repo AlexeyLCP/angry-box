@@ -45,6 +45,8 @@ USAGE:
     angry-box ssh inspect --addr A --user U --key K [--sudo] [--file PATH]
                                                   инспект ноды: sing-box/AWG/xray/caddy/
                                                   x-ui/pumbax-тулзы → обновление знаний
+    angry-box ssh trust --addr A [--file PATH]      подтвердить сохранённый отпечаток
+                                                  (после eyeball-сверки с probe)
     angry-box ssh add-node --addr A --user U --key K [--sudo] [--file PATH]
                                                   добавить ноду в стор + инспект
                                                   (знания об утилитах — сразу)
@@ -88,6 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         "ssh" => match args.get(1).map(String::as_str) {
             Some("probe") => ssh_probe(&args).await,
+            Some("trust") => ssh_trust(&args),
             Some("inspect") => ssh_inspect(&args).await,
             Some("add-node") => ssh_add_node(&args).await,
             Some("adopt-panel") => ssh_adopt_panel(&args).await,
@@ -169,7 +172,8 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     if let Some(st) = bot_cfg {
-        tokio::spawn(bot::run(Arc::new(st)));
+        // Отдельный поток+runtime (teloxide dispatch вешает чужой runtime)
+        bot::spawn(st);
     } else {
         eprintln!("telegram bot выключен (settings.telegram_bot.enabled=false или токена нет)");
     }
@@ -548,6 +552,40 @@ fn bot_config(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     settings.telegram_bot = Some(cfg);
     store::write_store_file(&sp, &sf)?;
     println!("бот настроен (enabled={}). Перезапусти serve, чтобы применить.", !disable);
+    Ok(())
+}
+
+/// ssh trust: подтвердить first-seen отпечаток ноды (оператор сверил его
+/// с probe-выводом вне канала — TOFU без auto-trust). Шифрование стора
+/// прозрачно (read/write через store API).
+fn ssh_trust(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = flag(args, "--addr").unwrap_or_default();
+    if addr.is_empty() {
+        usage();
+    }
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    let mut sf = match store::read_store_typed(&sp) {
+        Ok((sf, _)) => sf,
+        Err(e) => return Err(e.into()),
+    };
+    let Some(fp) = sf
+        .known_hosts
+        .iter()
+        .find(|kh| kh.addr == addr)
+        .map(|kh| kh.fingerprint.clone())
+    else {
+        return Err(format!("нет first-seen записи для {addr} — сначала ssh probe").into());
+    };
+    let kh = sf.known_hosts.iter_mut().find(|kh| kh.addr == addr).unwrap();
+    if kh.trusted {
+        println!("отпечаток {addr} уже подтверждён ({fp})");
+        return Ok(());
+    }
+    kh.trusted = true;
+    store::write_store_file(&sp, &sf)?;
+    println!("отпечаток подтверждён: {addr} = {fp}");
     Ok(())
 }
 

@@ -285,6 +285,119 @@ async fn fail_with_rollback<P: Prober + Send>(
 }
 
 #[cfg(test)]
+mod live {
+    //! LIVE-тесты на реальной ноде (#[ignore]; env ANGRY_LIVE_ADDR/USER/KEY/FP,
+    //! ANGRY_LIVE_STORE — путь стора). Запуск:
+    //!   cargo test applier::live -- --ignored --nocapture
+
+    use super::push_config;
+    use crate::crypto;
+    use crate::model::{s, NodeInbound, StoreFile};
+    use crate::ssh::{resolve_credential, StoreGate, SshClient};
+    use std::sync::{Arc, Mutex};
+
+    async fn connect_live() -> (SshClient, StoreFile, String) {
+        let addr = std::env::var("ANGRY_LIVE_ADDR").expect("ANGRY_LIVE_ADDR");
+        let user = std::env::var("ANGRY_LIVE_USER").unwrap_or_else(|_| "root".into());
+        let key = std::env::var("ANGRY_LIVE_KEY").expect("ANGRY_LIVE_KEY");
+        let store_path = std::env::var("ANGRY_LIVE_STORE").expect("ANGRY_LIVE_STORE");
+        let (sf, _) = crate::store::read_store_typed(std::path::Path::new(&store_path)).unwrap();
+        let keys = sf.settings.as_ref().map(|s| s.ssh_keys.clone()).unwrap_or_default();
+        let cred = resolve_credential(&key, &keys).unwrap();
+        let client = SshClient::connect(&addr, &user, &cred, Box::new(StoreGate { store: Arc::new(Mutex::new(sf.clone())) })).await.unwrap();
+        let addr2 = addr;
+        (client, sf, addr2)
+    }
+
+    /// Полный e2e: merged-рендер (mieres из импорта + свежий vless-reality
+    /// инбаунд с новыми ключами) → push_config (backup/check/restart/probe) →
+    /// on-node sing-box КЛИЕНТ через reality → curl egress → restore исходного
+    /// конфига. cargo test applier::live::live_vless_reality_e2e -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live_vless_reality_e2e() {
+        if std::env::var("ANGRY_LIVE_ADDR").is_err() {
+            eprintln!("SKIP: ANGRY_LIVE_ADDR не задан");
+            return;
+        }
+        let (mut client, sf, addr) = connect_live().await;
+        let node = sf.node_infos.iter().find(|n| !n.inbounds.is_empty()).expect("нода с инбаундами");
+        let node_id = node.host.id.clone();
+
+        // 0. исходный конфиг — для восстановления после теста
+        let original = client.download_file("/etc/sing-box/config.json").await.unwrap();
+
+        // 1. свежий vless-reality инбаунд + per-user юзеры
+        let (priv_b64, _pub_unused) = crypto::wg_keypair();
+        let pub_b64 = crypto::reality_public(&priv_b64).unwrap();
+        let sid = crypto::random_hex(4);
+        let shared_uuid = crypto::uuid4();
+        let mut vless_ib = NodeInbound {
+            protocol: "vless-reality".into(),
+            port: 8443,
+            source: Some("standalone".into()),
+            tag: Some("e2e-vless".into()),
+            ..Default::default()
+        };
+        vless_ib.uuid = Some(shared_uuid.clone());
+        vless_ib.server_priv_key = Some(priv_b64.clone());
+        vless_ib.short_id = Some(sid.clone());
+
+        let mut node2 = node.clone();
+        node2.inbounds.0.push(vless_ib.clone());
+        let users: Vec<crate::model::User> = sf
+            .users
+            .iter()
+            .filter(|u| !s(&u.vless_uuid).is_empty())
+            .cloned()
+            .collect();
+        assert!(!users.is_empty(), "в сторе нет юзера с vless_uuid (добавь клиента в UI)");
+
+        let cfg = crate::singbox::generate_merged_node(&node2, &users, &[], &crate::singbox::RoutingPlan::default(), "").unwrap();
+        let content = serde_json::to_string_pretty(&cfg).unwrap();
+
+        // 2. деплой через applier (backup → upload → check → restart → probe)
+        push_config(&mut client, &content, false).await.unwrap();
+        println!("deploy ok (mieres + vless-reality :8443)");
+
+        // 3. on-node sing-box КЛИЕНТ: reality → loopback → socks → curl egress
+        let client_cfg = serde_json::json!({
+            "log": {"level": "info"},
+            "inbounds": [{"type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": 11080}],
+            "outbounds": [
+                {"type": "vless", "tag": "vl-out", "server": "127.0.0.1", "server_port": 8443,
+                 "uuid": shared_uuid, "flow": "xtls-rprx-vision",
+                 "tls": {"enabled": true, "server_name": "www.microsoft.com",
+                         "utls": {"enabled": true, "fingerprint": "chrome"},
+                         "reality": {"enabled": true, "public_key": pub_b64, "short_id": sid}}},
+                {"type": "direct", "tag": "direct"}
+            ],
+            "route": {"final": "vl-out"}
+        });
+        client.upload_text(&serde_json::to_string(&client_cfg).unwrap(), "/tmp/ab-e2e-client.json", 0o644).await.unwrap();
+        let run_client = "nohup sing-box run -c /tmp/ab-e2e-client.json >/tmp/ab-e2e-client.log 2>&1 & sleep 2; systemctl is-active sing-box; echo CLIENT_UP";
+        let out = client.run_checked(run_client, std::time::Duration::from_secs(30)).await.unwrap();
+        println!("client: {}", out.stdout.trim());
+
+        // 4. трафик через туннель
+        let egress = client.run_checked(
+            "curl -sS --max-time 15 --socks5-hostname 127.0.0.1:11080 https://ifconfig.me",
+            std::time::Duration::from_secs(30),
+        ).await.unwrap();
+        println!("egress через reality: {}", egress.stdout.trim());
+        assert!(egress.stdout.contains(&addr.split(':').next().unwrap()), "egress IP = IP ноды");
+        let client_log = client.run("cat /tmp/ab-e2e-client.log | tail -3", std::time::Duration::from_secs(10)).await.unwrap();
+        println!("client log: {}", client_log.stdout.trim());
+
+        // 5. cleanup: клиент off + исходный конфиг назад
+        client.run_checked("pkill -f 'ab-e2e-client[.]json' || true", std::time::Duration::from_secs(10)).await.unwrap();
+        client.run_checked("rm -f /tmp/ab-e2e-client.json /tmp/ab-e2e-client.log", std::time::Duration::from_secs(10)).await.unwrap();
+        push_config(&mut client, &String::from_utf8(original).unwrap(), false).await.unwrap();
+        println!("исходный конфиг (mieru) восстановлен");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

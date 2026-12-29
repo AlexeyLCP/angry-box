@@ -178,6 +178,17 @@ id_ed25519, отпечаток TOFU сверен с ~/.ssh/known_hosts опер�
   ssh -R туннель конец-в-концы.
 - **apply** отдельным прогоном не требовался: push_config отработал внутри
   replace-panel (backup→upload→check→restart→probe).
+- **UI с реальными данными**: все страницы 200 (dashboard/nodes/карточка/
+  users/subs); add-client через форму → юзер с vless+mieru кредами и
+  токеном; /users/{id}/links → `mierus://…:20101` с живыми кредами.
+- **подписки**: subs push → 4 файла в /opt/angry-box/sub (raw/b64/clash/
+  html); GET /sub/{token} → 200, text/plain, ссылка внутри.
+- **vless-reality e2e** (live-тест applier::live): merged-рендер (mieres +
+  новый vless инбаунд, свежие ключи) → push_config → on-node sing-box
+  КЛИЕНТ (reality+utls) → curl через socks → egress = IP ноды → исходный
+  конфиг восстановлен. Core-протокол (ship-first) верифицирован целиком.
+- **бот**: токен через bot config → getMe OK, long-polling живой (взаимные
+  команды — от оператора: /start раскрывает Telegram ID).
 
 ## Живые баги, найденные и починенные (n1, 2026-12-29)
 
@@ -200,9 +211,16 @@ id_ed25519, отпечаток TOFU сверен с ~/.ssh/known_hosts опер�
 5. **Caddyfile: try_files внутри file_server** — неизвестная под-директива
    (Go-шаблон никогда не гонялся — сборка не ставилась из-за пустых
    чексумм). Фикс: try_files на уровне handle (b64-fallback сохранён).
+6. **teloxide 0.14 dispatch() вешает весь сервис** — dispatch() делает
+   std::thread::scope + вложенный tokio-runtime внутри чужого runtime:
+   CPU idle, axum не отвечает (изолировано: бот ON → hang, бот OFF → ок).
+   Фикс: бот на дедикат-потоке с собственным runtime (bot::spawn).
+7. **нет CLI-пути доверия ключа** — first-seen сохраняется, но подтвердить
+   было нечем (UI /trust не портирован). Новая команда `ssh trust --addr A`.
 
-Живой тест-канал: `ssh::tests::live_upload_roundtrip` (#[ignore], env
-ANGRY_LIVE_ADDR/USER/KEY/FP) — регрессионный каркас для upload/download.
+Живой тест-канал: `ssh::tests::live_upload_roundtrip` +
+`applier::live::live_vless_reality_e2e` (#[ignore], env ANGRY_LIVE_ADDR/
+USER/KEY/FP/STORE) — регрессионные каркасы upload/download и e2e-деплоя.
 
 ## Во время перехода
 

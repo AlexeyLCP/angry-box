@@ -499,9 +499,24 @@ async fn notify_loop(st: Arc<BotState>, bot: Bot) {
 
 // ─── Запуск ─────────────────────────────────────────────────────────────────
 
+/// Спавн бота на ОТДЕЛЬНОМ std::thread с собственным runtime.
+/// Живой баг n1: teloxide 0.14 dispatch() внутри чужого tokio-runtime делает
+/// std::thread::scope + вложенный runtime и вешает весь сервис (CPU idle,
+/// axum не отвечает). Дедикат-поток изолирует рантаймы; стор и write_lock
+/// шарятся через Arc (Send+Sync).
+pub fn spawn(st: BotState) {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("bot runtime");
+        rt.block_on(run(Arc::new(st)));
+    });
+}
+
 /// Точка входа бота: проверка токена (getMe), notify-цикл, диспетчер команд.
-pub async fn run(st: Arc<BotState>) {
-    let token = s(&st.cfg.token).trim().to_string();
+pub async fn run(st: Arc<BotState>) {    let token = s(&st.cfg.token).trim().to_string();
     if token.is_empty() {
         return;
     }
