@@ -1784,6 +1784,103 @@ mod live {
         client.close().await;
     }
 
+    /// MTProxy node-level живьём: инбаунд из стора + назначенный юзер →
+    /// sing-box принимает mtproxy inbound, TCP-порт слушает; restore.
+    #[tokio::test]
+    #[ignore]
+    async fn live_mtproxy_node_e2e() {
+        if std::env::var("ANGRY_LIVE_ADDR").is_err() {
+            eprintln!("SKIP: ANGRY_LIVE_ADDR не задан");
+            return;
+        }
+        let (mut client, sf) = connect_live().await;
+        let node = sf
+            .node_infos
+            .iter()
+            .find(|n| n.host.addr.split(':').next() == Some(std::env::var("ANGRY_LIVE_ADDR").unwrap().as_str()))
+            .expect("live-нода в сторе")
+            .clone();
+        let mut users_all = sf.users.0.clone();
+
+        // 1. mtproxy инбаунд ноды (443 занят caddy → 8443)
+        let ibm = crate::web::build_standalone_inbound("mtproxy", 8443, "", "2", "bedrock").unwrap();
+        let mut node2 = node.clone();
+        node2.inbounds.0.push(ibm);
+        // 2. юзер → MTProxy-клиент ноды (секрет ensured на клоне, Rule 5)
+        let mut u = users_all
+            .iter()
+            .find(|x| x.name == "awg-tester")
+            .expect("юзер awg-tester")
+            .clone();
+        if !u.mtproxy_nodes.iter().any(|x| x == &node.host.id) {
+            u.mtproxy_nodes.0.push(node.host.id.clone());
+        }
+        if !u.protocols.iter().any(|p| p == "mtproxy") {
+            u.protocols.0.push("mtproxy".into());
+        }
+        crate::usersvc::ensure_user_creds(&mut u);
+        assert_eq!(crate::model::s(&u.mtproxy_secret).len(), 32, "FakeTLS secret 32 hex");
+        for x in users_all.iter_mut() {
+            if x.id == u.id {
+                *x = u.clone();
+            }
+        }
+        // 3. merged: mtproxy inbound с юзерами из стора
+        let mtp: Vec<(String, String, String)> = crate::usersvc::list_mtproxy_users_for_node(
+            &(StoreFile { users: crate::model::List(users_all.clone()), ..sf.clone() }),
+            &node.host.id,
+        )
+        .into_iter()
+        .map(|x| {
+            (
+                x.name.clone(),
+                crate::model::s(&x.mtproxy_secret).to_string(),
+                crate::model::s(&x.mtproxy_domain).to_string(),
+            )
+        })
+        .collect();
+        assert_eq!(mtp.len(), 1, "юзер назначен на ноду");
+        let cfg = crate::singbox::generate_merged_node(
+            &node2,
+            &users_all,
+            &mtp,
+            &crate::singbox::RoutingPlan::default(),
+            "",
+        )
+        .unwrap();
+        let content = serde_json::to_string_pretty(&cfg).unwrap();
+
+        // 4. push (kernel awg0.conf уже на ноде — не трогаем)
+        let msg = crate::applier::push_config(&mut client, &content, false).await.unwrap();
+        println!("push mtproxy: {msg}");
+
+        // 5. верификация: sing-box активен, TCP 8443 слушает
+        let d = std::time::Duration::from_secs(30);
+        let (sb, _, _) = client.probe("systemctl is-active sing-box", d).await.unwrap();
+        assert_eq!(sb.trim(), "active", "sing-box принял mtproxy inbound");
+        let (port, _, _) = client
+            .probe("ss -tlnp 2>/dev/null | grep -c 8443", d)
+            .await
+            .unwrap();
+        assert!(port.trim().parse::<i32>().unwrap() >= 1, "mtproxy слушает TCP 8443");
+        let (awg0up, _, _) = client
+            .probe("systemctl is-active awg-quick@awg0", d)
+            .await
+            .unwrap();
+        assert_eq!(awg0up.trim(), "active", "kernel awg0 не пострадал");
+        // tg://proxy-ссылка клиента
+        let secret = crate::singbox::mtproxy_full_secret(
+            crate::model::s(&u.mtproxy_secret),
+            crate::model::s(&u.mtproxy_domain),
+        );
+        println!("tg://proxy?server={}&port=8443&secret={secret}", node.host.addr.split(':').next().unwrap_or(""));
+        println!("MTProxy node-level живой (TCP 8443)");
+
+        // 6. restore: merged без mtproxy + kernel awg0
+        restore_standalone(&mut client, &node).await;
+        client.close().await;
+    }
+
     /// Exit-серверный conf живьём: kernel принимает awg0.conf exit-ноды
     /// (10.11.0.1/24, единственный peer-балансер, MASQUERADE обеих подсетей),
     /// после — restore standalone-материала.

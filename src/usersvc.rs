@@ -66,6 +66,21 @@ pub fn ensure_user_creds(u: &mut User) {
     }
 }
 
+/// Порт ListMTProxyUsersForNode: юзеры с MTProxy-секретом, назначенные на
+/// ноду (u.mtproxy_nodes содержит node_id). Пустой secret = не MTProxy-клиент.
+pub fn list_mtproxy_users_for_node<'a>(
+    sf: &'a crate::model::StoreFile,
+    node_id: &str,
+) -> Vec<&'a crate::model::User> {
+    sf.users
+        .iter()
+        .filter(|u| {
+            !s(&u.mtproxy_secret).is_empty()
+                && u.mtproxy_nodes.iter().any(|n| n == node_id)
+        })
+        .collect()
+}
+
 /// Первый свободный туннельный IP в подсети prefix (host 2..254; .1 — сервер,
 /// .255 — broadcast). taken — занятые адреса в любой форме (с /32 или без).
 /// Порт allocateAWGPeerIPInSubnet. None = /24 исчерпан.

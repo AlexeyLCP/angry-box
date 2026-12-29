@@ -55,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/nodes/{id}/apply-merged", post(node_apply_merged))
         .route("/ui/nodes/{id}/inbound-add", post(node_inbound_add))
         .route("/ui/nodes/{id}/inbound-delete", post(node_inbound_delete))
+        .route("/ui/nodes/{id}/mtproxy-user", post(node_mtproxy_user))
         .route("/ui/nodes/{id}", get(node_detail).post(node_replace))
         .route("/ui/nodes/{id}/relay", axum::routing::post(node_relay))
         .route("/ui/users", get(users_page).post(user_add))
@@ -536,6 +537,7 @@ fn node_tab_protocols(n: &crate::model::NodeInfo, lang: Lang) -> String {
 <option value=\"naive\">naive</option>\
 <option value=\"mieru\">mieru</option>\
 <option value=\"trusttunnel\">trusttunnel</option>\
+<option value=\"mtproxy\">mtproxy (node-level)</option>\
 </select></div>\
 <div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
 <input name=\"port\" class=\"input input-bordered w-full\" required></div>\
@@ -673,6 +675,12 @@ fn node_tab_utilities(n: &crate::model::NodeInfo, lang: Lang) -> String {
 /// цепь, проходящая через ноду).
 fn node_tab_users(sf: &StoreFile, n: &crate::model::NodeInfo, lang: Lang) -> String {
     let has_access = |u: &crate::model::User| -> bool {
+        // MTProxy-клиент ноды (node-level назначение)
+        if !crate::model::s(&u.mtproxy_secret).is_empty()
+            && u.mtproxy_nodes.iter().any(|x| x == &n.host.id)
+        {
+            return true;
+        }
         if u.chain_names.iter().any(|cn| {
             sf.chains
                 .iter()
@@ -731,9 +739,46 @@ fn node_tab_users(sf: &StoreFile, n: &crate::model::NodeInfo, lang: Lang) -> Str
             t(lang, "users.status"),
         )
     };
+    // MTProxy (node-level): юзеры с секретом, назначенные на ноду. Назначение
+    // кладёт ноду в u.mtproxy_nodes + обеспечивает секрет (Rule 5); инбаунд
+    // рендерится node-level из стора (buildMTProxyInbound).
+    let assigned = crate::usersvc::list_mtproxy_users_for_node(sf, &n.host.id);
+    let mut mt_rows = String::new();
+    for u in assigned.iter() {
+        mt_rows.push_str(&format!(
+            "<tr><td><a class=\"link\" href=\"/ui/users/{0}/links\">{1}</a></td><td><code class=\"text-xs\">{2}</code></td><td>\
+<form method=\"post\" action=\"/ui/nodes/{3}/mtproxy-user\" class=\"m-0\">\
+<input type=\"hidden\" name=\"user\" value=\"{0}\"><input type=\"hidden\" name=\"action\" value=\"unassign\">\
+<button class=\"btn btn-xs btn-error\">✕</button></form></td></tr>",
+            u.id,
+            u.name,
+            crate::model::s(&u.mtproxy_secret),
+            n.host.id,
+        ));
+    }
+    let mut cand = String::new();
+    for u in sf.users.iter() {
+        if u.active && !u.mtproxy_nodes.iter().any(|x| x == &n.host.id) {
+            cand.push_str(&format!("<option value=\"{}\">{}</option>", u.id, u.name));
+        }
+    }
+    let mt_section = format!(
+        "<h2 class=\"text-lg mt-4 mb-2\">{0}</h2>\
+<table class=\"table table-sm\"><thead><tr><th>{1}</th><th>secret</th><th></th></tr></thead><tbody>{mt_rows}</tbody></table>\
+<form method=\"post\" action=\"/ui/nodes/{2}/mtproxy-user\" class=\"flex gap-2 mt-2\">\
+<select name=\"user\" class=\"select select-bordered\" required>{cand}</select>\
+<input type=\"hidden\" name=\"action\" value=\"assign\">\
+<button class=\"btn btn-sm\">{3}</button></form>\
+<p class=\"text-sm opacity-70 mt-2\">{4}</p>",
+        t(lang, "node.mtproxy_title"),
+        t(lang, "users.name"),
+        n.host.id,
+        t(lang, "node.mtproxy_assign"),
+        t(lang, "node.mtproxy_hint"),
+    );
     format!(
         "<h2 class=\"text-lg mb-2\">{}</h2>{table}\
-<p class=\"text-sm opacity-70 mt-2\">{}</p>",
+<p class=\"text-sm opacity-70 mt-2\">{}</p>{mt_section}",
         t(lang, "node.users_title"),
         t(lang, "node.users_hint"),
     )
@@ -801,9 +846,13 @@ pub fn build_standalone_inbound(
                 ib.server_name = Some(sni.trim().to_string());
             }
         }
+        "mtproxy" => {
+            // node-level: юзеры приходят из стора (mtproxy_nodes ноды),
+            // инбаунд несёт только порт — buildMTProxyInbound на рендере
+        }
         other => {
             return Err(format!(
-                "протокол \"{other}\" не поддерживается формой: vless-reality/naive/mieru/trusttunnel (mtproxy — node-level, отдельный срез; awg — kernel, отдельный срез)"
+                "протокол \"{other}\" не поддерживается формой: vless-reality/awg/naive/mieru/trusttunnel/mtproxy"
             ));
         }
     }
@@ -1083,6 +1132,12 @@ pub struct InboundForm {
 }
 
 #[derive(Deserialize)]
+pub struct MtproxyUserForm {
+    pub user: String,
+    pub action: String,
+}
+
+#[derive(Deserialize)]
 pub struct InboundTagForm {
     pub tag: String,
 }
@@ -1138,10 +1193,25 @@ async fn node_apply_merged(
             .ok_or("node not found")?;
         let (mut client, use_sudo, _node) = node_op_connect(&sf, &id).await?;
         let users: Vec<crate::model::User> = sf.lock().unwrap().users.0.clone();
+        // mtproxy node-level юзеры из стора (Go ListMTProxyUsersForNode):
+        // (name, secret_hex, fakeTLS-домен)
+        let mtproxy_users: Vec<(String, String, String)> = {
+            let g = sf.lock().unwrap();
+            crate::usersvc::list_mtproxy_users_for_node(&g, &id)
+                .into_iter()
+                .map(|u| {
+                    (
+                        u.name.clone(),
+                        crate::model::s(&u.mtproxy_secret).to_string(),
+                        crate::model::s(&u.mtproxy_domain).to_string(),
+                    )
+                })
+                .collect()
+        };
         let cfg = crate::singbox::generate_merged_node(
             &node,
             &users,
-            &[], // mtproxy node-level список из стора подтянется в отдельном срезе
+            &mtproxy_users,
             &crate::singbox::RoutingPlan::default(),
             "",
         )?;
@@ -1638,6 +1708,36 @@ async fn chain_users_set(
     crate::chains::assign_chain_users(&mut sf, &name, &selected);
     let _ = save_store(&st, &sf);
     Redirect::to(&format!("/ui/chains/{name}")).into_response()
+}
+
+/// MTProxy-клиент ноды (node-level): POST user=<id> action=assign|unassign.
+/// assign — нода в u.mtproxy_nodes + ensure секрет (32 hex) и FakeTLS-домен
+/// (Rule 5); unassign — нода уходит из списка (доступ закрывается).
+async fn node_mtproxy_user(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(id): AxPath<String>,
+    Form(f): Form<MtproxyUserForm>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let mut sf = load_store(&st);
+    if let Some(u) = sf.users.iter_mut().find(|u| u.id == f.user) {
+        if f.action == "assign" {
+            if !u.mtproxy_nodes.iter().any(|x| x == &id) {
+                u.mtproxy_nodes.0.push(id.clone());
+            }
+            if !u.protocols.iter().any(|p| p == "mtproxy") {
+                u.protocols.0.push("mtproxy".into());
+            }
+            crate::usersvc::ensure_user_creds(u);
+        } else {
+            u.mtproxy_nodes.0.retain(|x| x != &id);
+        }
+        let _ = save_store(&st, &sf);
+    }
+    Redirect::to(&format!("/ui/nodes/{id}?tab=users")).into_response()
 }
 
 /// Роль ноды цепи (exit-балансер): POST node=<id> role=<exit|"">. entry
@@ -2189,6 +2289,36 @@ async fn user_links(
                             .push_str(&format!("<div class=\"alert alert-error\">awg chain conf: {e}</div>")),
                     }
                 }
+                // MTProxy: tg://proxy-ссылки по нодам юзера (Go collectUserLinks)
+                let mut mt_links = String::new();
+                if !crate::model::s(&u.mtproxy_secret).is_empty() && !u.mtproxy_nodes.is_empty() {
+                    for nid in u.mtproxy_nodes.iter() {
+                        let Some(node) = sf.node_infos.iter().find(|n| n.host.id == *nid) else {
+                            continue;
+                        };
+                        let addr = node.host.addr.split(':').next().unwrap_or(&node.host.addr);
+                        let mut port = 443;
+                        for ib in node.inbounds.iter() {
+                            if ib.protocol == "mtproxy" && ib.port > 0 {
+                                port = ib.port;
+                                break;
+                            }
+                        }
+                        let secret = crate::singbox::mtproxy_full_secret(
+                            crate::model::s(&u.mtproxy_secret),
+                            crate::model::s(&u.mtproxy_domain),
+                        );
+                        let link = format!("tg://proxy?server={addr}&port={port}&secret={secret}");
+                        mt_links.push_str(&format!(
+                            "<div class=\"font-mono text-xs break-all\"><a class=\"link\" href=\"{link}\">{link}</a></div>"
+                        ));
+                    }
+                }
+                if !mt_links.is_empty() {
+                    chain_confs.push_str(&format!(
+                        "<h2 class=\"text-lg mt-4 mb-2\">MTProxy (tg://proxy)</h2>{mt_links}"
+                    ));
+                }
                 format!(
                     "<h1 class=\"text-2xl mb-2\">{}: {}</h1>\
 <p class=\"mb-4 opacity-70\">{}: {}</p>{table}{chain_confs}",
@@ -2457,18 +2587,64 @@ mod tests {
         assert!(s(&ib.server_priv_key).is_empty(), "материал — на деплое (ensure)");
         let ib3 = build_standalone_inbound("awg", 51843, "", "3", "bedrock").unwrap();
         assert_eq!(s(&ib3.awg_version), "3", "v3 userspace — разрешён");
+        // mtproxy: node-level инбаунд (порт только; юзеры из стора)
+        let ibm = build_standalone_inbound("mtproxy", 443, "", "2", "bedrock").unwrap();
+        assert_eq!(ibm.protocol, "mtproxy");
+        assert!(s(&ibm.tag).contains("mtproxy"), "тег содержит протокол");
         assert!(build_standalone_inbound("awg", 51841, "", "4", "bedrock")
             .unwrap_err()
             .contains("не поддерживается"));
         // валидация
         assert!(build_standalone_inbound("vless-reality", 0, "", "2", "bedrock").is_err());
         assert!(build_standalone_inbound("vless-reality", 70000, "", "2", "bedrock").is_err());
-        assert!(build_standalone_inbound("mtproxy", 443, "", "2", "bedrock")
-            .unwrap_err()
-            .contains("node-level"));
         assert!(build_standalone_inbound("tuic", 443, "", "2", "bedrock")
             .unwrap_err()
             .contains("не поддерживается"));
+        // mtproxy node-level: юзеры из стора — нода с назначенным юзером
+        // рендерит inbound с его секретом (FakeTLS full secret)
+        let mut sf = StoreFile::new();
+        let mut u = crate::model::User {
+            id: "u1".into(),
+            name: "alice".into(),
+            active: true,
+            mtproxy_secret: Some("a1b2c3d4e5f60718293a4b5c6d7e8f90".into()),
+            mtproxy_domain: Some("disk.yandex.ru".into()),
+            mtproxy_nodes: crate::model::List(vec!["n1".into()]),
+            ..Default::default()
+        };
+        sf.users.0.push(u);
+        let mtp = crate::usersvc::list_mtproxy_users_for_node(&sf, "n1");
+        assert_eq!(mtp.len(), 1, "юзер назначен на ноду");
+        let inb = crate::singbox::build_mtproxy_node_inbound(
+            "mtp-in",
+            443,
+            &mtp
+                .iter()
+                .map(|u| {
+                    (
+                        u.name.clone(),
+                        crate::model::s(&u.mtproxy_secret).to_string(),
+                        crate::model::s(&u.mtproxy_domain).to_string(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let j = serde_json::to_value(&inb).unwrap();
+        assert_eq!(j["type"], "mtproxy");
+        assert_eq!(
+            j["users"][0]["secret"],
+            format!("ee{}{}", "a1b2c3d4e5f60718293a4b5c6d7e8f90", {
+                let d = "disk.yandex.ru";
+                d.bytes().map(|b| format!("{b:02x}")).collect::<String>()
+            }),
+            "ee + secret + hex(domain)"
+        );
+        // tg://proxy-ссылка (Go collectUserLinks)
+        let link = crate::singbox::mtproxy_full_secret(
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            "disk.yandex.ru",
+        );
+        assert!(link.starts_with("ee") && link.len() == 2 + 32 + "disk.yandex.ru".len() * 2);
     }
 
     #[test]
