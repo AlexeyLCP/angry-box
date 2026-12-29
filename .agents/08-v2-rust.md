@@ -127,7 +127,11 @@ Naive+Mieru.
    chains (создание/топология/юзеры/деплой/delete), settings (hot-reload),
    users, subs. Всё перелинковано. Живой чек: 10 страниц 200, кнопки
    install-singbox/apply-merged отработали на n1 (mieres на 20101).
-   Осталось: HTMX-фрагменты, adopted-карточки, создание инбаундов из UI.
+   ИНБАУНДЫ ИЗ UI: форма на вкладке Протоколы (vless-reality/naive/mieru/
+   trusttunnel; материал один раз — Rule 5), delete только для standalone,
+   деплой кнопкой apply-merged. Живой цикл на n1: add 18443 → apply →
+   порт слушает → клиентская ссылка → delete → apply → закрыт.
+   Осталось: HTMX-фрагменты, adopted-карточки.
 9. [x] Подписки per-user → `src/subs.rs` (порт subscription.go + sub_clash.go +
    sub_singbox.go): collect_user_links (единый источник ссылок), форматы
    raw/b64/clash (AWG wireguard+amnezia-wg-option, vless-reality)/singbox
