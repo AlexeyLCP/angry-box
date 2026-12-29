@@ -53,6 +53,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/nodes/{id}/install-caddy", post(node_install_caddy))
         .route("/ui/nodes/{id}/subs-push", post(node_subs_push))
         .route("/ui/nodes/{id}/apply-merged", post(node_apply_merged))
+        .route("/ui/nodes/{id}/inspect", post(node_inspect))
         .route("/ui/nodes/{id}/inbound-add", post(node_inbound_add))
         .route("/ui/nodes/{id}/inbound-delete", post(node_inbound_delete))
         .route("/ui/nodes/{id}/mtproxy-user", post(node_mtproxy_user))
@@ -240,7 +241,7 @@ fn layout(lang: Lang, title: &str, active: &str, body: &str) -> String {
 <script src=\"https://cdn.jsdelivr.net/npm/htmx.org@2\"></script>\
 <link href=\"https://cdn.jsdelivr.net/npm/daisyui@5@latest/dist/full.min.css\" rel=\"stylesheet\" type=\"text/css\"/>\
 <script src=\"https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4\"></script>\
-</head><body class=\"min-h-screen\">\
+</head><body class=\"min-h-screen\" hx-boost=\"true\">\
 <div class=\"navbar bg-base-200\"><div class=\"navbar-start\"><a class=\"btn btn-ghost text-lg\" href=\"/ui\">🦀 angry-box v2</a></div>\
 <div class=\"navbar-center\"><ul class=\"menu menu-horizontal\">{}{}{}{}{}</ul></div>\
 <div class=\"navbar-end\"><a class=\"btn btn-ghost btn-sm\" href=\"/ui/logout\">{}</a></div></div>\
@@ -601,6 +602,8 @@ fn node_tab_protocols(n: &crate::model::NodeInfo, lang: Lang) -> String {
 <form method=\"post\" action=\"/ui/nodes/{id}/install-singbox\" class=\"m-0\">\
 <button class=\"btn btn-sm\">{}</button></form>\
 <form method=\"post\" action=\"/ui/nodes/{id}/apply-merged\" class=\"m-0\">\
+<button class=\"btn btn-sm\">{}</button></form>\
+<form method=\"post\" action=\"/ui/nodes/{id}/inspect\" class=\"m-0\">\
 <button class=\"btn btn-sm\">{}</button></form></div></div>\
 <h2 class=\"text-lg mb-2\">{}</h2>{ib_table}\
 <div class=\"card bg-base-200 p-4 mt-4\">\
@@ -646,6 +649,7 @@ fn node_tab_protocols(n: &crate::model::NodeInfo, lang: Lang) -> String {
         t(lang, "node.singbox_title"),
         t(lang, "node.singbox_install"),
         t(lang, "node.apply_merged"),
+        t(lang, "node.inspect_btn"),
         t(lang, "node.inbounds_title"),
         t(lang, "node.ib_add"),
         t(lang, "users.protocols"),
@@ -1265,6 +1269,137 @@ async fn node_apply_merged(
     }
     .await;
     node_op_result_page(&lang, &id, &t(lang, "node.apply_merged"), result)
+}
+
+/// Кнопка «Инспектировать» (adopted-карточки из inspect): проба ноды →
+/// карточки найденного (observed/managed/adopted) + знания в стор
+/// (только utilities — Rule: остальное noda сама покажет).
+async fn node_inspect(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let sf = Arc::new(Mutex::new(load_store(&st)));
+    let lang = normalize(&sf.lock().unwrap().settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    let outcome: Result<(crate::inspect::InspectReport, usize), String> = async {
+        let node = sf
+            .lock()
+            .unwrap()
+            .node_infos
+            .iter()
+            .find(|n| n.host.id == id)
+            .cloned()
+            .ok_or("node not found")?;
+        let (mut client, use_sudo, _) = node_op_connect(&sf, &id).await?;
+        let report = crate::inspect::inspect_node(&mut client, use_sudo, &node.host.addr)
+            .await
+            .map_err(|e| e.to_string())?;
+        client.close().await;
+        let applied = {
+            let mut g = sf.lock().unwrap();
+            let n = crate::inspect::apply_knowledge(&mut g, &node.host.addr, &report);
+            let _ = crate::store::write_store_file(&st.store_path, &g);
+            n
+        };
+        Ok((report, applied))
+    }
+    .await;
+    let body = match outcome {
+        Err(e) => format!("<div class=\"alert alert-error\">{e}</div>"),
+        Ok((report, applied)) => inspect_cards_html(lang, &report, applied),
+    };
+    Html(layout(
+        lang,
+        &t(lang, "node.inspect_title"),
+        "nodes",
+        &format!(
+            "<a class=\"btn btn-sm mb-4\" href=\"/ui/nodes/{id}\">← {}</a>{body}",
+            t(lang, "chains.detail")
+        ),
+    ))
+    .into_response()
+}
+
+/// Карточки inspect-отчёта: лестница observed→managed→adopted (закон п.3).
+fn inspect_cards_html(
+    lang: Lang,
+    r: &crate::inspect::InspectReport,
+    applied: usize,
+) -> String {
+    let role_badge = |role: crate::inspect::Role| match role {
+        crate::inspect::Role::Vpn => "<span class=\"badge badge-warning\">vpn</span>",
+        crate::inspect::Role::Panel => "<span class=\"badge badge-info\">panel</span>",
+        crate::inspect::Role::Utility => "<span class=\"badge badge-success\">utility</span>",
+        crate::inspect::Role::Tool => "<span class=\"badge badge-ghost\">tool</span>",
+    };
+    let mut rows = String::new();
+    for d in &r.items {
+        let state = if d.active {
+            "<span class=\"badge badge-success\">ACTIVE</span>"
+        } else if d.enabled {
+            "<span class=\"badge badge-info\">enabled</span>"
+        } else {
+            "<span class=\"badge badge-ghost\">—</span>"
+        };
+        rows.push_str(&format!(
+            "<tr><td><b>{}</b>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            d.kind,
+            d.unit.as_deref().map(|u| format!(" <code class=\"text-xs\">{u}</code>")).unwrap_or_default(),
+            role_badge(d.role.clone()),
+            state,
+            d.version.as_deref().unwrap_or("—"),
+            d.note.as_deref().unwrap_or(""),
+        ));
+    }
+    let items = if rows.is_empty() {
+        format!("<div class=\"alert\">{}</div>", t(lang, "node.inspect_none"))
+    } else {
+        format!(
+            "<table class=\"table table-sm\"><thead><tr><th>{}</th><th>role</th><th>{}</th><th>version</th><th></th></tr></thead><tbody>{rows}</tbody></table>",
+            t(lang, "users.name"),
+            t(lang, "users.status"),
+        )
+    };
+    // adopt-кандидаты: основной VPN + панель
+    let mut adopt = String::new();
+    if let Some(pv) = &r.primary_vpn {
+        adopt.push_str(&format!(
+            "<div class=\"card bg-base-300 p-4 mt-3\"><b>adopted-кандидат: {}</b> {} — unit {}{}<p class=\"text-sm opacity-70\">{}</p></div>",
+            pv.kind,
+            if pv.active { "ACTIVE" } else { "выключен" },
+            pv.unit.as_deref().unwrap_or("?"),
+            pv.config_path.as_deref().map(|c| format!(", cfg {c}")).unwrap_or_default(),
+            t(lang, "node.inspect_adopt_hint"),
+        ));
+    }
+    if let Some(p) = &r.panel {
+        adopt.push_str(&format!(
+            "<div class=\"card bg-base-300 p-4 mt-3\"><b>панель: {}</b> {} — db {}<p class=\"text-sm opacity-70\">{}</p></div>",
+            p.kind,
+            if p.active { "ACTIVE" } else { "выключен" },
+            p.db_path,
+            t(lang, "node.inspect_panel_hint"),
+        ));
+    }
+    for w in &r.other_vpns {
+        adopt.push_str(&format!(
+            "<div class=\"alert alert-warning text-sm\">{w}</div>"
+        ));
+    }
+    format!(
+        "<h1 class=\"text-2xl mb-2\">{}: {}</h1>\
+<p class=\"mb-4 opacity-70\">{} · {} {}</p>{items}{adopt}\
+<div class=\"alert alert-success mt-4\">{}: {applied}</div>",
+        t(lang, "node.inspect_title"),
+        r.addr,
+        r.os.as_deref().unwrap_or("?"),
+        t(lang, "node.inspect_applied"),
+        applied,
+        t(lang, "node.inspect_done"),
+    )
 }
 
 /// Ядро apply-merged (UI-кнопка и бот-команда /apply): нода → merged-конфиг
@@ -2818,6 +2953,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         // мусор — громкий отказ
         assert!(ssh_key_fingerprint_pem("not a key").is_err());
+    }
+
+    #[test]
+    fn inspect_cards_and_hx_boost() {
+        // hx-boost на body — SPA-навигация без перезагрузок (косметика v2)
+        let sf = sf_with_bot();
+        let html = settings_page_html(&sf, crate::i18n::Lang("ru"), false);
+        // layout рендерится вокруг body страницы — проверяем через login layout
+        let l = layout(crate::i18n::Lang("ru"), "t", "dash", "x");
+        assert!(l.contains("hx-boost=\"true\""), "hx-boost на body");
+
+        // adopted-карточки: рендер синтетического отчёта
+        let mut report = crate::inspect::InspectReport {
+            addr: "1.2.3.4:22".into(),
+            os: Some("Debian GNU/Linux 12".into()),
+            ..Default::default()
+        };
+        report.items.push(crate::inspect::Detected {
+            kind: "caddy".into(),
+            role: crate::inspect::Role::Utility,
+            unit: Some("caddy".into()),
+            active: true,
+            version: Some("v2.11.9".into()),
+            ..Default::default()
+        });
+        report.primary_vpn = Some(crate::inspect::Detected {
+            kind: "amnezia-box".into(),
+            role: crate::inspect::Role::Vpn,
+            unit: Some("amnezia-box".into()),
+            active: false,
+            config_path: Some("/opt/amnezia/amnezia.conf".into()),
+            ..Default::default()
+        });
+        report.panel = Some(crate::inspect::PanelInfo {
+            kind: "3x-ui".into(),
+            db_path: "/etc/x-ui/x-ui.db".into(),
+            service: "x-ui".into(),
+            active: true,
+        });
+        let html = inspect_cards_html(crate::i18n::Lang("ru"), &report, 3);
+        assert!(html.contains("caddy"), "utility в таблице");
+        assert!(html.contains("ACTIVE"));
+        assert!(html.contains("v2.11.9"));
+        assert!(html.contains("adopted-кандидат: amnezia-box"), "primary VPN card");
+        assert!(html.contains("панель: 3x-ui"), "panel card");
+        assert!(html.contains("/etc/x-ui/x-ui.db"));
+        assert!(html.contains("знаний применено") && html.contains("3"), "applied count");
+        // пустая нода — громкое «чистый сервер»
+        let empty = crate::inspect::InspectReport { addr: "x".into(), ..Default::default() };
+        assert!(inspect_cards_html(crate::i18n::Lang("ru"), &empty, 0).contains("чистый сервер"));
     }
 
     #[test]
