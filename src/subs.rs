@@ -633,10 +633,36 @@ pub fn build_user_singbox_json(user_name: &str, u: &User, links: &[UserLink]) ->
 }
 
 /// Человекочитаемая страница подписки (Go: templates.SubPage).
+/// QR ссылки в inline-SVG (аналоги шлют QR вместе со ссылкой). Пустая строка
+/// для слишком длинных текстов (version 40 не отсканировать с экрана) —
+/// ссылка остаётся текстом.
+fn qr_svg(text: &str) -> String {
+    if text.len() > 400 {
+        return String::new();
+    }
+    match qrcode::QrCode::new(text.as_bytes()) {
+        Ok(c) => {
+            use qrcode::render::Canvas as _;
+            c.render::<qrcode::render::svg::Color>()
+                .quiet_zone(true)
+                .to_image()
+        }
+        Err(_) => String::new(),
+    }
+}
+
 fn render_html_page(name: &str, links: &[&str], vpn: &[&str]) -> String {
     let mut items = String::new();
     for l in links {
-        items.push_str(&format!("<li class=\"break-all font-mono text-xs\">{}</li>", l));
+        let qr = qr_svg(l);
+        let qr_block = if qr.is_empty() {
+            String::new()
+        } else {
+            format!("<div style=\"background:#fff;padding:8px;width:180px\">{qr}</div>")
+        };
+        items.push_str(&format!(
+            "<li class=\"break-all font-mono text-xs\">{l}{qr_block}</li>"
+        ));
     }
     let vpn_block = if vpn.is_empty() {
         String::new()
@@ -653,7 +679,6 @@ fn render_html_page(name: &str, links: &[&str], vpn: &[&str]) -> String {
 }
 
 // ─── Пуш на ноды (Go: subpush.go / PushNodeSubscriptions) ────────────────────
-
 /// Пуш подписок всех юзеров на одну ноду (caddy раздаёт /opt/angry-box/sub).
 /// Clean-slate: старые файлы стираются, свежие пишутся (последний конфиг
 /// побеждает). Возвращает число записанных файлов.
@@ -701,4 +726,22 @@ pub async fn push_node_subscriptions<P: crate::ssh::Prober + Send>(
         }
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_page_qr_for_short_links_only() {
+        let short = "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&type=tcp";
+        let long = format!("vless://{}", "x".repeat(500));
+        let page = render_html_page("alice", &[short, &long], &[]);
+        assert!(page.contains("<svg"), "QR inline-SVG для короткой ссылки");
+        assert_eq!(page.matches("<svg").count(), 1, "длинная ссылка без QR");
+        assert!(page.contains(short) && page.contains(&long), "ссылки остаются текстом");
+        // vpn-конфы без QR (текст-блок)
+        let page2 = render_html_page("bob", &[], &["vpn://abcdef"]);
+        assert!(page2.matches("<svg").count() == 0 && page2.contains("vpn://abcdef"));
+    }
 }
