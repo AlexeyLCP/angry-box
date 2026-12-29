@@ -160,7 +160,11 @@ Naive+Mieru.
     ForNode порт), назначение MTProxy-клиентов на Users-вкладке ноды (нода в
     mtproxy_nodes + ensure секрет/домен, Rule 5), tg://proxy-ссылки на стр.
     юзера, apply-merged рендерит инбаунд с юзерами. LIVE: TCP 8443, ee-секрет.
-    Осталось: SSH-key менеджер, NotifyAuthLockout, HTMX-фрагменты.
+    SSH-KEY МЕНЕДЖЕР + БРУТФОРС-ЛИМИТЕР ГОТОВЫ (f1127ee): реестр ключей в
+    настройках (путь/PEM, fingerprint SHA256 = ssh-keygen -lf), ключи нодам
+    по имени; лимитер логина 5/15мин + алерт оператору в notify-чат (прямой
+    HTTPS — teloxide в чужом runtime). LIVE: локальная панель e2e (ключ,
+    fingerprint, lockout на 6-й попытке). Осталось: HTMX-фрагменты,
     SELF-INSTALL (п.4) ГОТОВ: ssh install-self (headless-инстанс: systemd
     unit angry-box.service, store /var/lib/angry-box, тарболл релиза со
     стабильными именами angry-box-v2-linux-<arch>.tar.gz + sha256
