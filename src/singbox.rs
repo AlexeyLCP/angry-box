@@ -1161,7 +1161,11 @@ mod tests {
         assert_eq!(ep["address"][0], "10.8.0.1/32", "подсеть → хост/32 (Go awgEndpointServerAddress)");
         assert_eq!(ep["peers"][0]["public_key"], "PUB1_AAAA=");
         assert_eq!(ep["peers"][0]["allowed_ips"][0], "10.8.0.2/32");
-        assert!(ep.get("header_protection_key").is_none(), "HPK — отдельный под-срез");
+        // AWG3 HPK: материал сгенерирован ensure'ом → endpoint несёт
+        // header_protection_key (base64) + S1-S4 >= 12
+        assert!(!ep["header_protection_key"].as_str().unwrap_or("").is_empty(), "HPK на endpoint");
+        assert!(ep["s1"].as_i64().unwrap() >= 12, "S1 >= 12 при HPK");
+        assert!(ep["s2"].as_i64().unwrap() >= 12);
         assert!(ep["jc"].is_i64(), "амнезия из сида инбаунда");
         // kernel-версии (1.5/2) — по-прежнему TUN, без endpoints
         let mut ib2 = ib("awg", 51841);
@@ -1175,6 +1179,59 @@ mod tests {
         let cfg2 = generate_merged_node(&node2, &[], &[], &RoutingPlan::default(), "").unwrap();
         assert_eq!(cfg2.endpoints.len(), 0);
         assert!(cfg2.inbounds.iter().any(|v| v["type"] == "tun"), "kernel путь: TUN");
+    }
+
+    #[test]
+    fn awg3_hpk_material_and_client_conf() {
+        // материал AWG3: HPK hex(64), CPM/RAT "lo-hi", Rule 5 — ensure дважды
+        let mut ib3 = ib("awg", 51845);
+        ib3.awg_version = Some("3".into());
+        crate::awg::ensure_inbound_awg_material(&mut ib3).unwrap();
+        let hpk = crate::model::s(&ib3.awg3_header_protection_key).to_string();
+        let cpa = crate::model::s(&ib3.awg3_content_padding_addition).to_string();
+        let rat = crate::model::s(&ib3.awg3_rekey_after_time).to_string();
+        assert_eq!(hpk.len(), 64, "HPK 32 байта hex");
+        assert!(hpk.chars().all(|c| c.is_ascii_hexdigit()));
+        let range_ok = |r: &str| {
+            let (a, b) = r.split_once('-').unwrap();
+            let (a, b): (i64, i64) = (a.parse().unwrap(), b.parse().unwrap());
+            a < b
+        };
+        assert!(range_ok(&cpa), "CPM lo-hi: {cpa}");
+        assert!(range_ok(&rat), "RAT lo-hi: {rat}");
+        assert!(ib3.awg3_mode);
+        crate::awg::ensure_inbound_awg_material(&mut ib3).unwrap();
+        assert_eq!(crate::model::s(&ib3.awg3_header_protection_key), hpk, "Rule 5");
+
+        // клиентский .conf: HPK в HEX + ТЕ ЖЕ поднятые S1-S4 (>= 12)
+        let mut u = User {
+            active: true,
+            awg_private_key: Some("PRIV_AAAA=".into()),
+            awg_public_key: Some("PUB1_AAAA=".into()),
+            awg_address: Some("10.8.0.2/32".into()),
+            ..Default::default()
+        };
+        let conf = crate::awg::inbound_client_conf(&ib3, "1.2.3.4", &u).unwrap();
+        assert!(conf.contains(&format!("HeaderProtectionKey = {hpk}")), "HPK hex на клиенте");
+        assert!(conf.contains(&format!("ContentPaddingAddition = {cpa}")));
+        assert!(conf.contains(&format!("RekeyAfterTime = {rat}")));
+        let s1 = conf
+            .lines()
+            .find(|l| l.starts_with("S1 = "))
+            .unwrap()
+            .split(" = ")
+            .nth(1)
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        assert!(s1 >= 12, "клиент рендерит поднятые S1-S4: {s1}");
+        // kernel-версия (2) — HPK на клиент не попадает
+        let mut ib2 = ib3.clone();
+        ib2.awg_version = Some("2".into());
+        ib2.awg3_header_protection_key = None;
+        let conf2 = crate::awg::inbound_client_conf(&ib2, "1.2.3.4", &u).unwrap();
+        assert!(!conf2.contains("HeaderProtectionKey"), "v2 — без HPK");
+        let _ = &mut u;
     }
 
     #[test]

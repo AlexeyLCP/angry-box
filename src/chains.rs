@@ -1730,6 +1730,7 @@ mod live {
         .unwrap();
         assert_eq!(cfg.endpoints.len(), 1, "v3 → userspace endpoint");
         let content = serde_json::to_string_pretty(&cfg).unwrap();
+        assert!(content.contains("header_protection_key"), "AWG3 HPK на endpoint");
 
         // 3. push: sing-box конфиг + kernel awg0 из стора (перезакатывается)
         let node_ip = node.host.addr.split(':').next().unwrap_or(&node.host.addr);

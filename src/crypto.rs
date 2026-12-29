@@ -109,6 +109,14 @@ pub fn random_hex(n: usize) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Случайное целое в [lo, hi] включительно (crypto/rand OsRng).
+pub fn random_range(lo: i64, hi: i64) -> i64 {
+    let span = (hi - lo + 1).max(1) as u64;
+    let mut b = [0u8; 8];
+    OsRng.fill_bytes(&mut b);
+    lo + (u64::from_le_bytes(b) % span) as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

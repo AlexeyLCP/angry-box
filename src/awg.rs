@@ -758,6 +758,15 @@ pub fn ensure_inbound_awg_material(ib: &mut crate::model::NodeInbound) -> Result
     if s(&ib.awg_seed).is_empty() {
         ib.awg_seed = Some(crate::crypto::random_hex(8));
     }
+    // AWG3 header protection материал: ОДИН раз на v3-инбаунд (Rule 5 —
+    // существующие клиенты не переконфигурируются на редеплое).
+    if s(&ib.awg_version) == "3" && s(&ib.awg3_header_protection_key).is_empty() {
+        let m = generate_awg3_material();
+        ib.awg3_mode = true;
+        ib.awg3_header_protection_key = Some(m.header_protection_key);
+        ib.awg3_content_padding_addition = Some(m.content_padding_addition);
+        ib.awg3_rekey_after_time = Some(m.rekey_after_time);
+    }
     Ok(())
 }
 
@@ -849,8 +858,8 @@ iptables -D FORWARD -o awg0 -j ACCEPT 2>/dev/null || true\n"
 /// awg0.conf не нужны. Порт buildAWGUserInboundMultiAddr: амнезия (Jc/S/H/I)
 /// из сида инбаунда, peers — юзеры с AWG-кредами (плейсхолдер, когда юзеров
 /// ещё нет — конфиг должен остаться валидным для sing-box).
-/// AWG3 HPK-поля НЕ пишутся: нужен AWG3-extended sing-box на ноде —
-/// kernel/HPK под-срез отдельный (громкий отказ вместо silent-поломки).
+/// AWG3 HPK-поля пишутся, когда материал персистен (sing-box на нодах
+/// поддерживает header_protection_key — live-verified `sing-box check`).
 pub fn build_userspace_awg_endpoint(
     ib: &crate::model::NodeInbound,
     tag: &str,
@@ -879,7 +888,7 @@ pub fn build_userspace_awg_endpoint(
     let raw = s(&ib.awg_server_address);
     let host = raw.split('/').next().unwrap_or("").trim();
     let server_addr = if host.is_empty() { "10.8.0.1/32".to_string() } else { format!("{host}/32") };
-    Ok(serde_json::json!({
+    let mut ep = serde_json::json!({
         "type": "awg",
         "tag": tag,
         "mtu": 1420,
@@ -891,7 +900,64 @@ pub fn build_userspace_awg_endpoint(
         "h1": amnezia.h1, "h2": amnezia.h2, "h3": amnezia.h3, "h4": amnezia.h4,
         "i1": amnezia.i1, "i2": amnezia.i2, "i3": amnezia.i3, "i4": amnezia.i4, "i5": amnezia.i5,
         "peers": peers,
-    }))
+    });
+    // AWG3 header protection (Go applyAWG3ToEndpoint): HPK hex→base64 + CPM/RAT
+    // диапазоны; S1-S4 >= 12 (sing-box валидирует: «s1 must be at least 12»).
+    if let Some(m) = inbound_awg3_material(ib) {
+        if let Some(hpk) = awg3_hpk_hex_to_base64(&m.header_protection_key) {
+            ep["header_protection_key"] = serde_json::json!(hpk);
+            if !m.content_padding_addition.is_empty() {
+                ep["content_padding_addition"] = serde_json::json!(m.content_padding_addition);
+            }
+            if !m.rekey_after_time.is_empty() {
+                ep["rekey_after_time"] = serde_json::json!(m.rekey_after_time);
+            }
+            for k in ["s1", "s2", "s3", "s4"] {
+                if ep[k].as_i64().unwrap_or(0) < 12 {
+                    ep[k] = serde_json::json!(12);
+                }
+            }
+        }
+    }
+    Ok(ep)
+}
+
+/// Материал AWG3 инбаунда (Go inboundAWG3MaterialForKernel): HPK hex + CPM/RAT.
+/// None = материал ещё не сгенерирован (ensure не гонялся на v3).
+pub fn inbound_awg3_material(ib: &crate::model::NodeInbound) -> Option<AwgObfsMaterial> {
+    let hpk = s(&ib.awg3_header_protection_key);
+    if hpk.is_empty() {
+        return None;
+    }
+    Some(AwgObfsMaterial {
+        awg3_mode: true,
+        header_protection_key: hpk.to_string(),
+        content_padding_addition: s(&ib.awg3_content_padding_addition).to_string(),
+        rekey_after_time: s(&ib.awg3_rekey_after_time).to_string(),
+        ..Default::default()
+    })
+}
+
+/// Генерация AWG3-материала (Go GenerateAWG3Material): HPK 32 байта hex,
+/// ContentPaddingAddition "lo-hi", RekeyAfterTime "lo-hi" (секунды — ритм
+/// handshake не фингерпринтится). Вызывается ОДИН раз на v3-инбаунд (Rule 5:
+/// существующие клиенты не переконфигурируются на редеплое).
+pub fn generate_awg3_material() -> AwgObfsMaterial {
+    AwgObfsMaterial {
+        awg3_mode: true,
+        header_protection_key: crate::crypto::random_hex(32),
+        content_padding_addition: format!(
+            "{}-{}",
+            crate::crypto::random_range(1, 16),
+            crate::crypto::random_range(17, 64)
+        ),
+        rekey_after_time: format!(
+            "{}-{}",
+            crate::crypto::random_range(90, 110),
+            crate::crypto::random_range(130, 180)
+        ),
+        ..Default::default()
+    }
 }
 
 // ─── Сборка конфига AmneziaOptions инбаунда из персистентного материала ──────
@@ -941,7 +1007,21 @@ pub fn inbound_client_conf(
     node_ip: &str,
     user: &crate::model::User,
 ) -> Result<String, String> {
-    let amnezia = inbound_amnezia_options(ib, node_ip)?;
+    let mut amnezia = inbound_amnezia_options(ib, node_ip)?;
+    // v3: HPK-материал в клиентский .conf (приложение AmneziaWG 3.0 ждёт hex).
+    let material = if s(&ib.awg_version) == "3" {
+        inbound_awg3_material(ib)
+    } else {
+        None
+    };
+    // Сервер (endpoint) поднимает S1-S4 >= 12 при HPK — клиент рендерит ТЕ ЖЕ
+    // значения, иначе header protection handshake расходится (Go-контракт).
+    if material.is_some() {
+        amnezia.s1 = amnezia.s1.max(12);
+        amnezia.s2 = amnezia.s2.max(12);
+        amnezia.s3 = amnezia.s3.max(12);
+        amnezia.s4 = amnezia.s4.max(12);
+    }
     Ok(render_client_awg_conf(ClientAwgConfParams {
         host: node_ip.to_string(),
         port: ib.port,
@@ -949,7 +1029,7 @@ pub fn inbound_client_conf(
         server_pub: s(&ib.server_pub_key).to_string(),
         address: s(&user.awg_address).to_string(),
         amnezia: Some(&amnezia),
-        material: None,
+        material: material.as_ref(),
         version: s(&ib.awg_version).to_string(),
         psk: s(&user.awg_preshared_key).to_string(),
     }))
