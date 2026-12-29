@@ -4,6 +4,90 @@ All notable changes to Angry-box are documented here. Versions follow a light
 semver: patch (0.x.Y) for fixes/hardening within the v0.2 product focus, minor
 (0.Y.0) for new protocols/features. The format is based on Keep a Changelog.
 
+## [v0.13.0] — 2026-12-29
+
+### ⚙️ v2: полный операторский контур — цепи, бот, AWG3, QR
+
+Восемь срезов поверх v0.12.0: AWG-цепи и балансер живьём, бот с управлением
+нодами и подписками (набор 3x-ui/Marzban), AmneziaWG на свежих нодах,
+AWG3 (userspace + header protection), MTProxy из UI, SSH-ключи + защита
+панели, QR на подписках.
+
+**Что изменилось**
+
+- **AWG-цепи**: kernel awg0 с пирами-юзерами (multi-peer), материал на цепи
+  (Rule 5: транспортные пары 10.9.0.x + entry-пара + сид phenomenonRT),
+  merged-деплой не затирает standalone-инбаунды ноды (Go
+  buildMergedNodeConfig), коллизия awg0 — громкое предупреждение (Go #10).
+- **Multi-exit балансер**: exit-линки из ролей нод (UI-тоггл), awg-exit-nX
+  на балансере (Table=off, rp_filter=0, обфускация обоих концов), awg0
+  exit-ноды с MASQUERADE обеих подсетей, TUN-балансер с fallback-группой.
+- **AmneziaWG на свежих нодах** (`ensure_awg_module`): Amnezia PPA + DKMS
+  сборка AWG3-модуля из пинованного тарболла (sha256 fail-closed), скрипт
+  байт-точен с Go; релиз публикует amneziawg-src.tar.gz.
+- **AWG3**: v3-инбаунд = userspace sing-box endpoint; header protection
+  (HPK hex + CPM/RAT) — материал один раз, endpoint и клиентский .conf
+  рендерят согласованные S1-S4>=12. Поддержка sing-box подтверждена живой
+  пробой `sing-box check`.
+- **Бот**: /server (живой статус ноды), /restart (с верификацией), /apply
+  (merged из стора), /user, /extend, /disable|/enable, /nodes с версиями.
+  Живой баг №10: `%` в данных ломал fmt_go подстановки.
+- **MTProxy из UI**: node-level инбаунд из стора, назначение MTProxy-клиентов
+  на ноду, tg://proxy-ссылки (FakeTLS ee-секрет).
+- **SSH-key менеджер + брутфорс-лимитер панели**: реестр ключей (путь/PEM,
+  fingerprint = ssh-keygen -lf), 5 неудач за 15 мин → IP заблокирован +
+  алерт оператору в notify-чат.
+- **Косметика**: hx-boost (SPA-навигация), кнопка «Инспектировать» →
+  adopted-карточки (found-объекты + кандидаты на adopt/replace).
+- **QR на подписках**: inline-SVG QR для шэр-линков (панель и caddy).
+- **145 unit + 8 live тестов**; 11 живых багов починено; TUIC/Hysteria2
+  заморожены.
+
+⚠️ Осторожно при эксплуатации!
+
+---
+
+### ⚙️ v2: full operator loop — chains, bot, AWG3, QR
+
+Eight slices on top of v0.12.0: AWG chains and balancer verified live, a bot
+with node and subscription management (the 3x-ui/Marzban set), AmneziaWG on
+fresh nodes, AWG3 (userspace + header protection), MTProxy from the UI,
+SSH keys + panel brute-force protection, QR on subscriptions.
+
+**What changed**
+
+- **AWG chains**: kernel awg0 with per-user peers (multi-peer), chain
+  material (Rule 5: transport pairs 10.9.0.x + entry pair + phenomenonRT
+  seed), merged deploy does not wipe the node's standalone inbounds (Go
+  buildMergedNodeConfig), awg0 collision warned loudly (Go #10).
+- **Multi-exit balancer**: exit links derived from node roles (UI toggle),
+  awg-exit-nX on the balancer (Table=off, rp_filter=0, obfuscation on both
+  ends), exit-node awg0 with MASQUERADE of both subnets, TUN balancer with
+  a fallback group.
+- **AmneziaWG on fresh nodes** (`ensure_awg_module`): Amnezia PPA + DKMS
+  build of the AWG3 module from a pinned tarball (sha256 fail-closed), the
+  script is byte-exact with Go; the release publishes amneziawg-src.tar.gz.
+- **AWG3**: v3 inbound = userspace sing-box endpoint; header protection
+  (HPK hex + CPM/RAT) — material generated once, the endpoint and the
+  client .conf render matching S1-S4>=12. sing-box support confirmed by a
+  live `sing-box check` probe.
+- **Bot**: /server (live node status), /restart (verified), /apply (merged
+  from the store), /user, /extend, /disable|/enable, /nodes with versions.
+  Live bug #10: `%` inside data broke fmt_go substitutions.
+- **MTProxy from the UI**: node-level inbound from the store, MTProxy client
+  assignment on the node, tg://proxy links (FakeTLS ee-secret).
+- **SSH-key manager + panel brute-force limiter**: a key registry (path/PEM,
+  fingerprint = ssh-keygen -lf), 5 failures in 15 min → IP locked out +
+  an operator alert in the bot notify chat.
+- **Cosmetics**: hx-boost (SPA navigation), an Inspect button → adopted
+  cards (found objects + adopt/replace candidates).
+- **QR on subscriptions**: inline-SVG QR for share links (panel and caddy).
+- **145 unit + 8 live tests**; 11 live bugs fixed; TUIC/Hysteria2 frozen.
+
+⚠️ Use with care!
+
+---
+
 ## [v0.12.0] — 2026-12-29
 
 ### ⚙️ v2: живой контур + интерфейс + AWG — v2 устанавливается сам
