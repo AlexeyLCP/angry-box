@@ -667,7 +667,7 @@ pub fn build_dns_with_detour(
 // ─── AWG TUN-overlay (awg_tun_overlay.go) ────────────────────────────────────
 
 pub const TUN_INBOUND_TAG: &str = "tun-in";
-const TUN_INTERFACE_NAME: &str = "sing-box-tun";
+pub const TUN_INTERFACE_NAME: &str = "sing-box-tun";
 const TUN_ADDRESS: &str = "172.16.250.1/30";
 const TUN_MTU: i32 = 1200;
 /// OFF (Go: defaultAutoRedirect): auto_redirect FATAL'ится без nftables/netlink

@@ -148,8 +148,123 @@ async fn probe_service_up<P: Prober + Send>(
 
 /// Полная деплой-последовательность sing-box конфига (Go: pushConfigLocked).
 /// Возвращает "success" или ошибку с человекочитаемой диагностикой.
-pub async fn push_config<P: Prober + Send>(
+// ─── AWG-деплой (порт chain/awg_push.go, минимальный срез) ──────────────────
+
+/// Один kernel awg-quick .conf для пуша на ноду.
+#[derive(Debug, Clone)]
+pub struct AwgConfFile {
+    /// /etc/amnezia/amneziawg/awg0.conf
+    pub path: String,
+    /// awg-quick@awg0
+    pub service: String,
+    pub content: String,
+}
+
+pub const AWG_CONF_DIR: &str = "/etc/amnezia/amneziawg";
+
+/// ip_forward до поднятия awgN: без него ядро отбрасывает пакеты между awgN и
+/// sing-box-tun (egress молча не работает — референс-деплой, PROGRESS §8).
+async fn ensure_ip_forward<P: Prober + Send>(p: &mut P, use_sudo: bool) -> Result<(), SshError> {
+    p.probe(
+        &sudo_b(use_sudo, "sysctl -w net.ipv4.ip_forward=1 >/dev/null"),
+        Duration::from_secs(30),
+    )
+    .await?;
+    // persist: /etc/sysctl.d/99-angry-box.conf (sudo: tmp + cp)
+    let persist = "net.ipv4.ip_forward = 1";
+    if use_sudo {
+        p.upload(persist, "/tmp/ab-sysctl.conf", 0o644).await?;
+        p.probe(
+            &sudo_b(
+                true,
+                "cp /tmp/ab-sysctl.conf /etc/sysctl.d/99-angry-box.conf && rm -f /tmp/ab-sysctl.conf",
+            ),
+            Duration::from_secs(30),
+        )
+        .await?;
+    } else {
+        p.upload(persist, "/etc/sysctl.d/99-angry-box.conf", 0o644).await?;
+    }
+    Ok(())
+}
+
+/// AWG-деплой: (1) kernel .confs с бэкапом и enable+restart awg-quick@N,
+/// (2) sing-box конфиг (check → restart → probe), (3) на фейле sing-box —
+/// откат ОБЕИХ прослоек (Go: pushConfigWithAWG). Конфы пусты → plain push.
+pub async fn push_config_with_awg<P: Prober + Send>(
     p: &mut P,
+    cfg_content: &str,
+    files: &[AwgConfFile],
+    use_sudo: bool,
+) -> Result<String, SshError> {
+    if files.is_empty() {
+        return push_config(p, cfg_content, use_sudo).await;
+    }
+
+    // 0. каталог + ip_forward
+    p.probe(
+        &sudo_b(use_sudo, &format!("mkdir -p {AWG_CONF_DIR}")),
+        Duration::from_secs(30),
+    )
+    .await?;
+    ensure_ip_forward(p, use_sudo).await?;
+
+    // 1. kernel .confs: бэкап (best-effort) → upload → enable+restart.
+    let mut backups: Vec<(String, String, String)> = Vec::new(); // (path, service, backup)
+    for f in files {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let backup = format!("{}.bak-ab-{ts}", f.path);
+        p.probe(
+            &sudo_b(use_sudo, &format!("cp {0} {backup} 2>/dev/null || true", f.path)),
+            Duration::from_secs(15),
+        )
+        .await?;
+        let q = crate::ssh::quote_posix(&f.path);
+        p.upload(&f.content, &f.path, 0o600)
+            .await
+            .map_err(|e| SshError::Ssh(format!("awg conf {}: {e}", f.path)))?;
+        if use_sudo {
+            p.probe(&sudo_b(true, &format!("chmod 600 {q}")), Duration::from_secs(15)).await?;
+        }
+        p.probe(
+            &sudo_b(
+                use_sudo,
+                &format!("systemctl enable {0} && systemctl restart {0}", f.service),
+            ),
+            Duration::from_secs(60),
+        )
+        .await
+        .map_err(|e| SshError::Ssh(format!("{} restart: {e}", f.service)))?;
+        backups.push((f.path.clone(), f.service.clone(), backup));
+    }
+
+    // 2. sing-box конфиг.
+    match push_config(p, cfg_content, use_sudo).await {
+        Ok(msg) => Ok(msg),
+        Err(cfg_err) => {
+            // 3. rollback kernel-конфов (панель/sing-box откатил себя сам)
+            eprintln!("pushConfigWithAWG: sing-box failed ({cfg_err}) — rollback awg confs");
+            for (path, service, backup) in &backups {
+                let _ = p.probe(
+                    &sudo_b(use_sudo, &format!("cp {backup} {path} 2>/dev/null || true")),
+                    Duration::from_secs(15),
+                )
+                .await;
+                let _ = p.probe(
+                    &sudo_b(use_sudo, &format!("systemctl restart {service}")),
+                    Duration::from_secs(60),
+                )
+                .await;
+            }
+            Err(cfg_err)
+        }
+    }
+}
+
+pub async fn push_config<P: Prober + Send>(    p: &mut P,
     cfg_content: &str,
     use_sudo: bool,
 ) -> Result<String, SshError> {

@@ -19,6 +19,7 @@
 use crate::model::awg_version::{awg_version_at_least, AWG_VERSION_2, AWG_VERSION_3};
 #[cfg(test)]
 use crate::model::awg_version::AWG_VERSION_1X;
+use crate::model::s;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -694,4 +695,129 @@ mod tests {
         assert_eq!(awg3_hpk_hex_to_base64("zz"), None);
         assert_eq!(awg3_hpk_hex_to_base64("ab"), None);
     }
+}
+
+// ─── Материал standalone AWG-инбаунда (kernel awg-quick путь) ────────────────
+
+fn parse_preset_spec(spec: &str) -> (crate::presets::Profile, crate::presets::Mode) {
+    // Спец в obfuscation: "bedrock"/"java" (Mode фиксирован Balanced до
+    // появления выбора в форме — sane default каталога phenomenonRT).
+    match spec.trim() {
+        "java" => (crate::presets::Profile::Java, crate::presets::Mode::Balanced),
+        _ => (crate::presets::Profile::Bedrock, crate::presets::Mode::Balanced),
+    }
+}
+
+/// Параметры phenomenonRT-пресета для AWG-инбаунда (закон п.8): сид
+/// персистится, параметры пересчитываются детерминированно (генератор
+/// golden-лок) — сервер и клиент рендерят ОДИНАКОВЫЕ значения.
+pub fn inbound_amnezia_options(
+    ib: &crate::model::NodeInbound,
+    node_ip: &str,
+) -> Result<AmneziaOptions, String> {
+    let (profile, mode) = parse_preset_spec(s(&ib.obfuscation));
+    let params = crate::presets::generate(crate::presets::PresetOpts {
+        profile,
+        awg_version: if s(&ib.awg_version) == "3" { 3 } else { 2 },
+        mode,
+        mtu: 1420,
+        ip: node_ip.to_string(),
+        port: ib.port.max(0) as u32,
+        seed: s(&ib.awg_seed).to_string(),
+        header_key: None,
+    })?;
+    Ok(crate::presets::to_amnezia_options(&params))
+}
+
+/// Идемпотентный AWG-материал инбаунда (Rule 5: существующие ключи/сид не
+/// трогаем — клиенты не переконфигурируются на редеплое). Заполняет missing:
+/// серверная пара, сэмпл-пир клиента, адрес туннеля, сид пресета.
+///
+/// Ключи — StdEncoding (awg-quick/wg setconf ждёт WG-форму 44 символа с '=';
+/// живой баг n1: RawURL-ключи отвергаются «Key is not the correct length or
+/// format»). Ключ-валидатор регенерирует ТОЛЬКО malformed-материал (баг-
+/// фикс: RawURL-материал не мог принять ни один клиент).
+pub fn ensure_inbound_awg_material(ib: &mut crate::model::NodeInbound) -> Result<(), String> {
+    if s(&ib.awg_version).is_empty() {
+        ib.awg_version = Some("2".into());
+    }
+    let wg_std = |key: &str| key.len() == 44 && key.ends_with('=');
+    if !wg_std(s(&ib.server_priv_key)) {
+        let (priv_b64, pub_b64) = crate::crypto::wg_keypair_std();
+        ib.server_priv_key = Some(priv_b64);
+        ib.server_pub_key = Some(pub_b64);
+    }
+    if !wg_std(s(&ib.awg_client_priv)) {
+        let (priv_b64, pub_b64) = crate::crypto::wg_keypair_std();
+        ib.awg_client_priv = Some(priv_b64);
+        ib.awg_client_pub = Some(pub_b64);
+    }
+    if s(&ib.awg_server_address).is_empty() {
+        ib.awg_server_address = Some("10.8.0.1/24".into());
+    }
+    if s(&ib.awg_seed).is_empty() {
+        ib.awg_seed = Some(crate::crypto::random_hex(8));
+    }
+    Ok(())
+}
+
+/// Конфигурация AmneziaOptions инбаунда из персистентного материала.
+pub fn inbound_amnezia_ref(
+    ib: &crate::model::NodeInbound,
+    node_ip: &str,
+) -> Result<AmneziaOptions, String> {
+    inbound_amnezia_options(ib, node_ip)
+}
+
+/// Серверный awg-quick .conf для standalone AWG-инбаунда: пири-юзеры
+/// (awg-протокол с ключами и адресами), TUN-overlay интерфейс, CPS-материал.
+pub fn inbound_server_conf(
+    ib: &crate::model::NodeInbound,
+    node_ip: &str,
+    users: &[&crate::model::User],
+    iface: &str,
+    tun_interface: &str,
+) -> Result<String, String> {
+    let amnezia = inbound_amnezia_options(ib, node_ip)?;
+    let peers: Vec<AwgServerPeer> = users
+        .iter()
+        .filter(|u| !s(&u.awg_public_key).is_empty() && !s(&u.awg_address).is_empty())
+        .map(|u| AwgServerPeer {
+            public_key: s(&u.awg_public_key).to_string(),
+            allowed_ips: s(&u.awg_address).to_string(),
+            preshared_key: s(&u.awg_preshared_key).to_string(),
+        })
+        .collect();
+    Ok(render_server_awg_conf(AwgServerConfParams {
+        server_private_key: s(&ib.server_priv_key).to_string(),
+        listen_port: ib.port,
+        tunnel_address: s(&ib.awg_server_address).to_string(),
+        mtu: 0,
+        amnezia: Some(&amnezia),
+        awg_version: s(&ib.awg_version).to_string(),
+        awg3: None,
+        peers,
+        tun_interface: tun_interface.to_string(),
+        interface_name: iface.to_string(),
+    }))
+}
+
+/// Клиентский .conf для юзера через AWG-инбаунд (копируемый на устройство).
+pub fn inbound_client_conf(
+    ib: &crate::model::NodeInbound,
+    node_ip: &str,
+    user: &crate::model::User,
+) -> Result<String, String> {
+    let amnezia = inbound_amnezia_options(ib, node_ip)?;
+    Ok(render_client_awg_conf(ClientAwgConfParams {
+        host: node_ip.to_string(),
+        port: ib.port,
+        client_priv: s(&user.awg_private_key).to_string(),
+        server_pub: s(&ib.server_pub_key).to_string(),
+        address: s(&user.awg_address).to_string(),
+        amnezia: Some(&amnezia),
+        material: None,
+        version: s(&ib.awg_version).to_string(),
+        psk: s(&user.awg_preshared_key).to_string(),
+    }))
 }

@@ -138,6 +138,8 @@ pub fn t<'a>(lang: Lang, key: &'a str) -> &'a str {
         ("node.ib_added", "Инбаунд добавлен в стор — примени merged-конфиг", "Inbound added to store — apply the merged config"),
         ("node.ib_note", "Креды инбаунда генерируются один раз; после добавления жми «Применить merged-конфиг». Клиентские ссылки появятся на странице клиента.", "Inbound credentials are generated once; after adding, click Apply merged config. Client links appear on the client page."),
         ("node.sni", "SNI", "SNI"),
+        ("node.awg_version", "Версия AWG", "AWG version"),
+        ("node.awg_preset", "Пресет мимикрии", "Mimicry preset"),
         ("dash.web", "Паутина нод", "Node web"),
         ("dash.chains_link", "Цепи", "Chains"),
         ("dash.go_nodes", "Ноды", "Nodes"),

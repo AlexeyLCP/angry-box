@@ -531,6 +531,7 @@ fn node_tab_protocols(n: &crate::model::NodeInfo, lang: Lang) -> String {
 <div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
 <select name=\"protocol\" class=\"select select-bordered w-full\">\
 <option value=\"vless-reality\">vless-reality</option>\
+<option value=\"awg\">awg (kernel)</option>\
 <option value=\"naive\">naive</option>\
 <option value=\"mieru\">mieru</option>\
 <option value=\"trusttunnel\">trusttunnel</option>\
@@ -539,6 +540,18 @@ fn node_tab_protocols(n: &crate::model::NodeInfo, lang: Lang) -> String {
 <input name=\"port\" class=\"input input-bordered w-full\" required></div>\
 <div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
 <input name=\"sni\" class=\"input input-bordered w-full\" placeholder=\"{}\"></div>\
+</div>\
+<div class=\"grid grid-cols-2 gap-2\">\
+<div><label class=\"label\"><span class=\"label-text\">{} (awg)</span></label>\
+<select name=\"awg_version\" class=\"select select-bordered w-full\">\
+<option value=\"2\">2.0 (kernel+CPS)</option>\
+<option value=\"1.5\">1.5 (legacy)</option>\
+</select></div>\
+<div><label class=\"label\"><span class=\"label-text\">{} (awg)</span></label>\
+<select name=\"preset\" class=\"select select-bordered w-full\">\
+<option value=\"bedrock\">bedrock</option>\
+<option value=\"java\">java</option>\
+</select></div>\
 </div>\
 <p class=\"text-sm opacity-70\">{}</p>\
 <button class=\"btn btn-sm\">{}</button>\
@@ -558,6 +571,8 @@ fn node_tab_protocols(n: &crate::model::NodeInfo, lang: Lang) -> String {
         t(lang, "chains.transport_port"),
         t(lang, "node.sni"),
         crate::singbox::DEFAULT_SNI,
+        t(lang, "node.awg_version"),
+        t(lang, "node.awg_preset"),
         t(lang, "node.ib_note"),
         t(lang, "node.ib_add"),
         t(lang, "nodes.replace_title"),
@@ -727,10 +742,14 @@ fn node_tab_users(sf: &StoreFile, n: &crate::model::NodeInfo, lang: Lang) -> Str
 /// Материал нового standalone-инбаунда: свежие креды ноды (Rule 5 —
 /// генерируются ОДИН раз при создании). mtproxy не включён: он node-level
 /// (рендер из списка стора, не из инбаунда) — отдельный срез.
+/// awg_version/preset — для AWG ("1.5"/"2"; "3" — kernel HPK, отдельный
+/// под-срез); пресет — каталог phenomenonRT (bedrock/java).
 pub fn build_standalone_inbound(
     protocol: &str,
     port: i32,
     sni: &str,
+    awg_version: &str,
+    preset: &str,
 ) -> Result<crate::model::NodeInbound, String> {
     if !(1..=65535).contains(&port) {
         return Err(format!("порт {port} вне 1..65535"));
@@ -756,6 +775,20 @@ pub fn build_standalone_inbound(
                     sni.trim().to_string()
                 },
             );
+        }
+        "awg" => {
+            // kernel AWG: материал (ключи/адрес/сид) генерит
+            // ensure_inbound_awg_material на деплое
+            if !matches!(awg_version.trim(), "1.5" | "2") {
+                return Err(format!(
+                    "AWG версия \"{awg_version}\" не поддерживается формой: 1.5/2 (v3 kernel HPK — отдельный под-срез)"
+                ));
+            }
+            ib.awg_version = Some(awg_version.trim().to_string());
+            ib.obfuscation = Some(match preset.trim() {
+                "java" => "java".into(),
+                _ => "bedrock".into(),
+            });
         }
         "naive" | "mieru" | "trusttunnel" => {
             // креды юзеров (ensure_user_creds); TLS naive/trusttunnel —
@@ -784,7 +817,7 @@ async fn node_inbound_add(
     }
     let mut sf = load_store(&st);
     let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
-    let body = match build_standalone_inbound(&f.protocol, f.port, &f.sni) {
+    let body = match build_standalone_inbound(&f.protocol, f.port, &f.sni, &f.awg_version, &f.preset) {
         Err(e) => format!("<div class=\"alert alert-error\">{e}</div>"),
         Ok(ib) => {
             let n = sf.node_infos.iter_mut().find(|n| n.host.id == id);
@@ -1041,6 +1074,8 @@ pub struct InboundForm {
     pub protocol: String,
     pub port: i32,
     pub sni: String,
+    pub awg_version: String,
+    pub preset: String,
 }
 
 #[derive(Deserialize)]
@@ -1108,11 +1143,46 @@ async fn node_apply_merged(
         )?;
         let content = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
         let n_in = node.inbounds.len();
-        let msg = crate::applier::push_config(&mut client, &content, use_sudo)
-            .await
-            .map_err(|e| e.to_string())?;
+
+        // AWG-инбаунды → kernel awg-quick .conf (TUN-overlay уже в sing-box cfg).
+        let node_ip = crate::chains::extract_host(&node.host.addr);
+        let mut awg_files = Vec::new();
+        for ib in node.inbounds.iter().filter(|ib| ib.protocol == "awg") {
+            let mut ibc = ib.clone();
+            crate::awg::ensure_inbound_awg_material(&mut ibc)?;
+            let awg_users: Vec<&crate::model::User> = users
+                .iter()
+                .filter(|u| u.protocols.iter().any(|p| p == "awg"))
+                .collect();
+            let content = crate::awg::inbound_server_conf(&ibc, &node_ip, &awg_users, "awg0", crate::singbox::TUN_INTERFACE_NAME)?;
+            awg_files.push(crate::applier::AwgConfFile {
+                path: format!("{}/awg0.conf", crate::applier::AWG_CONF_DIR),
+                service: "awg-quick@awg0".into(),
+                content,
+            });
+        }
+        // материалы сохраняются в стор (Rule 5: ключи не перегенерируются)
+        {
+            let mut sf = sf.lock().unwrap();
+            let n = sf.node_infos.iter_mut().find(|n| n.host.id == id);
+            if let Some(n) = n {
+                for ib in n.inbounds.0.iter_mut().filter(|ib| ib.protocol == "awg") {
+                    crate::awg::ensure_inbound_awg_material(ib)?;
+                }
+            }
+            let _ = crate::store::write_store_file(&st.store_path, &sf);
+        }
+        let msg = if awg_files.is_empty() {
+            crate::applier::push_config(&mut client, &content, use_sudo)
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            crate::applier::push_config_with_awg(&mut client, &content, &awg_files, use_sudo)
+                .await
+                .map_err(|e| e.to_string())?
+        };
         client.close().await;
-        Ok(vec![format!("inbounds: {n_in}; {}", msg)])
+        Ok(vec![format!("inbounds: {n_in}; awg confs: {}; {}", awg_files.len(), msg)])
     }
     .await;
     node_op_result_page(&lang, &id, &t(lang, "node.apply_merged"), result)
@@ -1894,22 +1964,35 @@ async fn user_links(
                             continue;
                         }
                         let ip = node.host.addr.split(':').next().unwrap_or(&node.host.addr);
-                        let uri = singbox::build_client_uri(singbox::ClientUriParams {
-                            proto: ib.protocol.as_str(),
-                            ip,
-                            port: ib.port,
-                            uuid: crate::model::s(&u.vless_uuid),
-                            pub_key: crate::model::s(&ib.server_pub_key),
-                            short_id: crate::model::s(&ib.short_id),
-                            name: &format!("{}-{}", u.name, ib.protocol),
-                            user: Some(u),
-                            sni: "",
-                        });
+                        // AWG: полный клиентский .conf (копируемый на устройство),
+                        // материал инбаунда персистентен (закон п.8, Rule 5).
+                        let cell = if ib.protocol == "awg" {
+                            match crate::awg::inbound_client_conf(ib, ip, u) {
+                                Ok(conf) => {
+                                    format!(
+                                        "<pre class=\"font-mono text-xs whitespace-pre-wrap\">{}</pre>",
+                                        conf
+                                    )
+                                }
+                                Err(e) => format!("<span class=\"text-error\">awg conf: {e}</span>"),
+                            }
+                        } else {
+                            singbox::build_client_uri(singbox::ClientUriParams {
+                                proto: ib.protocol.as_str(),
+                                ip,
+                                port: ib.port,
+                                uuid: crate::model::s(&u.vless_uuid),
+                                pub_key: crate::model::s(&ib.server_pub_key),
+                                short_id: crate::model::s(&ib.short_id),
+                                name: &format!("{}-{}", u.name, ib.protocol),
+                                user: Some(u),
+                                sni: "",
+                            })
+                        };
                         rows.push_str(&format!(
-                            "<tr><td>{} ({})</td><td class=\"font-mono text-xs break-all\">{}</td></tr>",
+                            "<tr><td>{} ({})</td><td class=\"font-mono text-xs break-all\">{cell}</td></tr>",
                             node.host.id,
                             singbox::inbound_tag(ib, i),
-                            uri,
                         ));
                     }
                 }
@@ -2162,7 +2245,7 @@ mod tests {
 
     #[test]
     fn inbound_material_generation() {
-        let ib = build_standalone_inbound("vless-reality", 8443, "").unwrap();
+        let ib = build_standalone_inbound("vless-reality", 8443, "", "2", "bedrock").unwrap();
         assert_eq!(ib.protocol, "vless-reality");
         assert_eq!(ib.port, 8443);
         assert_eq!(s(&ib.source), "standalone");
@@ -2176,13 +2259,58 @@ mod tests {
         assert_eq!(s(&ib.short_id).len(), 8, "short_id 8 hex");
         assert_eq!(s(&ib.server_name), crate::singbox::DEFAULT_SNI, "пустой SNI = дефолт");
         // mieru: без reality-материала
-        let ib = build_standalone_inbound("mieru", 20101, "").unwrap();
+        let ib = build_standalone_inbound("mieru", 20101, "", "2", "bedrock").unwrap();
         assert!(s(&ib.server_priv_key).is_empty());
         assert!(s(&ib.uuid).is_empty());
+        // awg: версия 2 + пресет в obfuscation; v3 отказ
+        let ib = build_standalone_inbound("awg", 51841, "", "2", "java").unwrap();
+        assert_eq!(s(&ib.awg_version), "2");
+        assert_eq!(s(&ib.obfuscation), "java");
+        assert!(s(&ib.server_priv_key).is_empty(), "материал — на деплое (ensure)");
+        assert!(build_standalone_inbound("awg", 51841, "", "3", "bedrock")
+            .unwrap_err()
+            .contains("под-срез"));
         // валидация
-        assert!(build_standalone_inbound("vless-reality", 0, "").is_err());
-        assert!(build_standalone_inbound("vless-reality", 70000, "").is_err());
-        assert!(build_standalone_inbound("mtproxy", 443, "").unwrap_err().contains("node-level"));
-        assert!(build_standalone_inbound("tuic", 443, "").unwrap_err().contains("не поддерживается"));
+        assert!(build_standalone_inbound("vless-reality", 0, "", "2", "bedrock").is_err());
+        assert!(build_standalone_inbound("vless-reality", 70000, "", "2", "bedrock").is_err());
+        assert!(build_standalone_inbound("mtproxy", 443, "", "2", "bedrock")
+            .unwrap_err()
+            .contains("node-level"));
+        assert!(build_standalone_inbound("tuic", 443, "", "2", "bedrock")
+            .unwrap_err()
+            .contains("не поддерживается"));
+    }
+
+    #[test]
+    fn awg_material_deterministic_and_idempotent() {
+        // Rule 5: ensure не трогает существующее; сид даёт bit-одинаковые
+        // параметры серверу и клиенту (генератор golden-лок).
+        let mut ib = build_standalone_inbound("awg", 51841, "", "2", "bedrock").unwrap();
+        crate::awg::ensure_inbound_awg_material(&mut ib).unwrap();
+        let (priv_a, seed_a) = (s(&ib.server_priv_key).to_string(), s(&ib.awg_seed).to_string());
+        assert!(!priv_a.is_empty() && !seed_a.is_empty());
+        assert_eq!(s(&ib.awg_server_address), "10.8.0.1/24");
+        crate::awg::ensure_inbound_awg_material(&mut ib).unwrap();
+        assert_eq!(s(&ib.server_priv_key), priv_a);
+        assert_eq!(s(&ib.awg_seed), seed_a);
+        // сервер и клиент из ОДНОГО материала: Jc/S/H согласованы.
+        // I1-I5 (CPS) — INITIATOR-ONLY: kernel setconf отвергает I1-I5 в
+        // conf-теле (живая проверка Debian 13, Go awg_server.go §53) —
+        // сервер БЕЗ I1, клиент (приложение) С I1.
+        let user = crate::model::User {
+            awg_private_key: Some(s(&ib.awg_client_priv).to_string()),
+            awg_address: Some("10.8.0.2/32".into()),
+            ..Default::default()
+        };
+        let server = crate::awg::inbound_server_conf(&ib, "1.2.3.4", &[&user], "awg0", "sing-box-tun").unwrap();
+        let client = crate::awg::inbound_client_conf(&ib, "1.2.3.4", &user).unwrap();
+        for line in ["Jc = ", "S1 = ", "H1 = "] {
+            let sv = server.lines().find(|l| l.starts_with(line)).expect(line);
+            let cv = client.lines().find(|l| l.starts_with(line)).expect(line);
+            assert_eq!(sv, cv, "сервер и клиент согласованы: {line}");
+        }
+        assert!(!server.contains("\nI1 = "), "kernel setconf отвергает I1-I5 (responder)");
+        assert!(client.contains("\nI1 = "), "клиент — initiator, CPS в теле");
+        assert!(server.contains("PostUp"), "TUN-overlay PostUp (FORWARD awg0↔tun)");
     }
 }

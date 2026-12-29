@@ -485,6 +485,12 @@ pub struct NodeInbound {
     /// Селектор версии AWG; пусто = "2" (kernel+CPS). См. awg_version.rs.
     pub awg_version: Option<String>,
 
+    /// Seed phenomenonRT-пресета (закон п.8): параметры (Jc/S1-S4/H/I)
+    /// пересчитываются детерминированно из сида — сервер и клиент рендерят
+    /// ОДИНАКОВЫЕ значения, Rule 5 (редеплой не переконфигурирует клиентов).
+    /// Пусто = материал ещё не генерировался.
+    pub awg_seed: Option<String>,
+
     // AWG 3.0 (legacy-тоггл v0.8.10, алиас AWGVersion=="3"). При эффективной
     // "3" инбаунд рендерится userspace sing-box `type:"awg"` endpoint.
     pub awg3_mode: bool,
