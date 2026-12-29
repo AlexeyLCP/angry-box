@@ -164,7 +164,12 @@ Naive+Mieru.
     настройках (путь/PEM, fingerprint SHA256 = ssh-keygen -lf), ключи нодам
     по имени; лимитер логина 5/15мин + алерт оператору в notify-чат (прямой
     HTTPS — teloxide в чужом runtime). LIVE: локальная панель e2e (ключ,
-    fingerprint, lockout на 6-й попытке). Осталось: HTMX-фрагменты,
+    fingerprint, lockout на 6-й попытке). БОТ: УПРАВЛЕНИЕ НОДАМИ И ПОДПИСКАМИ (cfbef6e): /server (живой статус по SSH —
+    аптайм/load/RAM/диск/сервисы), /restart (с верификацией), /apply (merged
+    из стора — ядро apply_merged_core общее с UI), /user (карточка+подписка),
+    /extend, /disable|/enable (аудит). fmt_go фикс: % в данных не съедал
+    плейсхолдеры (live-баг №10). LIVE: /server//restart//apply на n1.
+    Осталось: HTMX-фрагменты,
     SELF-INSTALL (п.4) ГОТОВ: ssh install-self (headless-инстанс: systemd
     unit angry-box.service, store /var/lib/angry-box, тарболл релиза со
     стабильными именами angry-box-v2-linux-<arch>.tar.gz + sha256
