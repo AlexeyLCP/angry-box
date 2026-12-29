@@ -392,7 +392,15 @@ pub fn convert_panel_import(node_id: &str, db: &PanelDB) -> PanelImportResult {
             }
             "naive" | "mieru" | "trusttunnel" => {
                 // Сайдкар-протоколы: креды в панели HMAC-производные и НЕ
-                // хранятся — импортированные юзеры получают НОВЫЕ креды.
+                // хранятся — импортированные юзеры получают НОВЫЕ креды
+                // (Go: ensureTunnelUserCreds). Без минтинга конфиг собирается
+                // с пустым users[] и sing-box check честно падает (n1).
+                for c in &clients {
+                    if let Some(ai) = find_user(&mut accs, &mut keys, &mut res, c) {
+                        crate::usersvc::ensure_user_creds(&mut accs[ai].user);
+                        apply_traffic(&mut accs[ai], db.traffics.get(&c.email));
+                    }
+                }
                 let ib = NodeInbound {
                     protocol: pi.protocol.clone(),
                     port: pi.port,
@@ -400,14 +408,9 @@ pub fn convert_panel_import(node_id: &str, db: &PanelDB) -> PanelImportResult {
                     tag: Some(tag),
                     ..Default::default()
                 };
-                for c in &clients {
-                    if let Some(ai) = find_user(&mut accs, &mut keys, &mut res, c) {
-                        apply_traffic(&mut accs[ai], db.traffics.get(&c.email));
-                    }
-                }
                 res.node_inbounds.push(ib);
                 res.report.push(format!(
-                    "inbound \"{remark}\": {} :{} импортирован ({} клиент(ов) получат НОВЫЕ креды)",
+                    "inbound \"{remark}\": {} :{} импортирован ({} клиент(ов), свежие креды)",
                     pi.protocol,
                     pi.port,
                     clients.len()

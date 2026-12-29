@@ -96,9 +96,8 @@ pub fn render_caddyfile(domain: &str, revision: i64) -> String {
 \t\trewrite @raw {{path}}.raw\n\
 \t\trewrite @b64 {{path}}.b64\n\
 \t\trewrite @browser {{path}}.html\n\
-\t\tfile_server {{\n\
-\t\t\ttry_files {{path}} {{path}}.b64\n\
-\t\t}}\n\
+\t\ttry_files {{path}} {{path}}.b64\n\
+\t\tfile_server\n\
 \t}}\n\
 \thandle {{\n\
 \t\trespond 404\n\
@@ -274,7 +273,9 @@ mod tests {
         assert!(cf.contains("reverse_proxy 127.0.0.1:8900"));
         assert!(cf.contains("handle_path /sub/*"));
         assert!(cf.contains("root * /opt/angry-box/sub"));
-        // Go-переговор формата: query + UA + fallback b64
+        // Go-переговор формата: query + UA + fallback b64; try_files — на
+        // уровне handle (в file_server это неизвестная под-директива —
+        // живой баг n1, у Go-caddy сборка никогда не ставилась)
         assert!(cf.contains("rewrite @clash {path}.clash.yaml"));
         assert!(cf.contains("rewrite @raw {path}.raw"));
         assert!(cf.contains("try_files {path} {path}.b64"));

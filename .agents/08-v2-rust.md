@@ -155,6 +155,55 @@ Naive+Mieru.
     применение — перезапуском serve, shortcut). i18n ru/en Go-вербат.
     shortcut: NotifyAuthLockout — с портом лимитера авторизации панели.
 
+## Живые проверки (n1, 2026-12-29) — ПРОЙДЕНЫ
+
+Контур v2 впервые тронул реальный сервер (root@144.31.224.212, ключ
+id_ed25519, отпечаток TOFU сверен с ~/.ssh/known_hosts оператора):
+
+- **probe**: TOFU first-seen → отказ с отпечатком → trust → uname OK.
+- **inspect**: детекторы живьём (sing-box, awg-quick@awg0, x-ui, acme, sub);
+  знания обновились (+acme, +sub в NodeInfo).
+- **add-node** (новая CLI-команда, порт Go host add): Host+NodeInfo+инспект.
+- **adopt-panel**: БД x-ui 311KB скачана, импорт — 1 mieru-инбаунд + 1 юзер,
+  5 инбаундов (cover/tproxy/gateway) пропущены с отчётом.
+- **subs push**: clean-slate отработал, 0 файлов (токена нет — ленивый минт).
+- **replace-panel**: ПОЛНЫЙ ЦИКЛ PASS — импорт → бэкап БД → стоп x-ui → наш
+  sing-box (проверка+старт) → стор обновлён. Два фейла по пути — оба с
+  корректным rollback (панель восстановлена).
+- **install-caddy**: официальный 2.11.9 скачан+sha512, юнит ab-caddy, Caddyfile
+  поднят (домен-плейсхолдер n1-test.invalid: ACME не выдаст серт — нужен
+  реальный домен; сервис активен).
+- **реле панели**: тумблер в UI → `panel relay up` → curl с ноды на
+  127.0.0.1:8900 вернул локальную панель (HTTP 200, `<title>angry-box v2`) —
+  ssh -R туннель конец-в-концы.
+- **apply** отдельным прогоном не требовался: push_config отработал внутри
+  replace-panel (backup→upload→check→restart→probe).
+
+## Живые баги, найденные и починенные (n1, 2026-12-29)
+
+1. **ssh probe: first-seen не сохранялся** — `connect()` выходил через `?`
+   раньше записи стора; write жил только в ветке `run`. Исправлено: HostKey
+   отказ connect-пути тоже сохраняет стор.
+2. **upload_text вис/падал на живом sshd** — wait_channel считал Eof
+   терминалом; sshd шлёт CHANNEL_EOF (stdout закрыт) ДО exit-status →
+   ложный `exit -1` у всех загрузок. Фикс: терминал только CHANNEL_CLOSE
+   (порядок подтверждён сырым каналом: WindowAdjusted→Success→Eof→
+   ExitStatus→None). Наш close после Close — не-fatal (канал уже снят).
+3. **импорт сайдкар-протоколов не минтил креды** — mieru/naive/trusttunnel
+   юзеры шли с пустыми кредами → конфиг с пустым users[] → sing-box check
+   «users is empty». Фикс: ensure_user_creds на импорте (Go:
+   ensureTunnelUserCreds).
+4. **merged-рендер всегда рисовал DNS с detour** — для standalone нод detour
+   на «пустой» direct-out sing-box 1.13 отвергает на старте; Go рисует DNS
+   только для цепей (gate AB_ROUTE_DNS) и с final=dns-direct. Фикс: без DNS
+   секции нет и default_domain_resolver.
+5. **Caddyfile: try_files внутри file_server** — неизвестная под-директива
+   (Go-шаблон никогда не гонялся — сборка не ставилась из-за пустых
+   чексумм). Фикс: try_files на уровне handle (b64-fallback сохранён).
+
+Живой тест-канал: `ssh::tests::live_upload_roundtrip` (#[ignore], env
+ANGRY_LIVE_ADDR/USER/KEY/FP) — регрессионный каркас для upload/download.
+
 ## Во время перехода
 
 - Go-дерево заморожено для фич; Rust-модуль сверяется с эталоном до удаления Go.

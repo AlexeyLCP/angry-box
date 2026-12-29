@@ -1058,11 +1058,19 @@ pub fn generate_merged_node(
             level: "info".into(),
             output: "/var/log/sing-box/sing-box.log".into(),
         }),
-        dns: Some(build_dns_with_detour("direct-out", &plan.direct_domains)),
+        // DNS с detour — только для цепных нод (Go: gate AB_ROUTE_DNS + roles).
+        // Для standalone (replace-panel import) DNS-секции нет вовсе: detour на
+        // "пустой" direct-out sing-box 1.13 отвергает на старте (живой баг n1),
+        // а final=dns-chain на цепи — bootstrap-цикл (Go: final = dns-direct).
+        // Без DNS нет и default_domain_resolver (Go: "stays empty").
+        dns: None,
         endpoints: Vec::new(),
         inbounds,
         outbounds,
-        route: Some(section),
+        route: {
+            section.default_domain_resolver = None;
+            Some(section)
+        },
         ..Default::default()
     })
 }
@@ -1407,9 +1415,9 @@ mod tests {
         // rule_set URL: geoip-префикс → sing-geoip
         let rs = json["route"]["rule_set"].as_array().unwrap();
         assert_eq!(rs[0]["url"], format!("{RULESET_GEOIP_URL}/geoip-ru.srs"));
-        // DNS с detour
-        assert_eq!(json["dns"]["final"], "dns-chain");
-        assert_eq!(json["dns"]["servers"][0]["detour"], "direct-out");
+        // DNS для standalone merged-рендера не emitится (Go: gate AB_ROUTE_DNS;
+        // detour на "пустой" direct-out sing-box 1.13 отвергает — живой баг n1)
+        assert!(json["dns"].is_null(), "dns: {:?}", json["dns"]);
     }
 
     #[test]

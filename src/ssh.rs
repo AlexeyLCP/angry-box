@@ -402,7 +402,8 @@ impl SshClient {
         let mut channel = self.handle.channel_open_session().await?;
         channel.exec(true, cmd.to_string()).await?;
         let out = wait_channel(&mut channel, timeout).await?;
-        channel.close().await?;
+        // Close мог прийти от сервера (канал уже снят) — наш close не обязателен.
+        let _ = channel.close().await;
         Ok(out)
     }
 
@@ -452,7 +453,7 @@ impl SshClient {
                 },
                 other => other,
             })?;
-        channel.close().await?;
+        let _ = channel.close().await;
         if out.exit_code != 0 {
             return Err(SshError::Command {
                 cmd: format!("upload {remote_path}"),
@@ -512,7 +513,10 @@ impl SshClient {
     }
 }
 
-/// Читает stdout/stderr/exit-status канала до Close/Eof с дедлайном.
+/// Читает stdout/stderr/exit-status канала до Close с дедлайном.
+/// ВАЖНО (живой баг n1): Eof НЕ терминал — sshd шлёт CHANNEL_EOF при закрытии
+/// stdout команды (напр. `cat > file`) ДО exit-status; ранний break терял
+/// статус → ложные сбои загрузок. Терминал — только CHANNEL_CLOSE.
 async fn wait_channel(
     channel: &mut russh::Channel<client::Msg>,
     timeout: Duration,
@@ -530,7 +534,7 @@ async fn wait_channel(
                 ChannelMsg::ExitStatus { exit_status } => {
                     out.exit_code = exit_status as i32;
                 }
-                ChannelMsg::Eof | ChannelMsg::Close => break,
+                ChannelMsg::Close => break,
                 _ => {}
             }
         }
@@ -717,5 +721,57 @@ mod tests {
         let fp = fingerprint_sha256(&wire);
         assert!(fp.starts_with("SHA256:"));
         assert_eq!(fp.len(), 7 + 43, "base64 без паддинга: 43 символа");
+    }
+
+    /// LIVE-тест upload/download пути (russh exec+data+eof). Запуск руками:
+    ///   ANGRY_LIVE_ADDR=root@144.31.224.212 ANGRY_LIVE_KEY=C:\...\id_ed25519
+    ///   cargo test ssh::tests::live_upload_roundtrip -- --ignored --nocapture
+    /// Пропускается без ANGRY_LIVE_ADDR (без сети в обычном прогоне).
+    #[tokio::test]
+    #[ignore]
+    async fn live_upload_roundtrip() {
+        let Ok(addr) = std::env::var("ANGRY_LIVE_ADDR") else {
+            eprintln!("SKIP: ANGRY_LIVE_ADDR не задан");
+            return;
+        };
+        let user = std::env::var("ANGRY_LIVE_USER").unwrap_or_else(|_| "root".into());
+        let key = std::env::var("ANGRY_LIVE_KEY").expect("ANGRY_LIVE_KEY");
+        let mut sf = StoreFile::new();
+        sf.known_hosts.0.push(KnownHost {
+            // TOFU-ключ = raw addr без порта (как пишет StoreGate из connect)
+            addr: addr.clone(),
+            fingerprint: std::env::var("ANGRY_LIVE_FP").unwrap_or_default(),
+            trusted: true,
+            ..Default::default()
+        });
+        let cred = resolve_credential(&key, &[]).unwrap();
+        let mut c = SshClient::connect(&addr, &user, &cred, Box::new(StoreGate { store: Arc::new(Mutex::new(sf)) })).await.unwrap();
+
+        // 0. базовый exec жив?
+        let out = c.run("echo base-ok", Duration::from_secs(10)).await.unwrap();
+        assert_eq!(out.stdout.trim(), "base-ok");
+
+        // 1. маленький upload в /tmp
+        let t = tokio::time::timeout(Duration::from_secs(15), c.upload_text("hello-live", "/tmp/ab-live-test.txt", 0o644)).await;
+        println!("upload small: {:?}", t.as_ref().map(|r| r.is_ok()));
+        t.unwrap().unwrap();
+
+        // 3. download обратно
+        let back = c.download_file("/tmp/ab-live-test.txt").await.unwrap();
+        assert_eq!(back, b"hello-live");
+        println!("download roundtrip: ok");
+
+        // 4. upload в /etc (корневой, владелец root) — повторение сценария replace-panel
+        let t = tokio::time::timeout(Duration::from_secs(15), c.upload_text("[Unit]\nDescription=ab-live\n", "/etc/systemd/system/ab-live-test.service", 0o644)).await;
+        println!("upload /etc: {:?}", t.as_ref().map(|r| r.is_ok()));
+        match t {
+            Ok(Ok(())) => {
+                let _ = c.run_checked("rm -f /etc/systemd/system/ab-live-test.service", Duration::from_secs(10)).await.unwrap();
+                println!("upload /etc: ok");
+            }
+            Ok(Err(e)) => panic!("upload /etc failed: {e}"),
+            Err(_) => panic!("upload /etc TIMEOUT — russh data/eof path завис"),
+        }
+        c.close().await;
     }
 }

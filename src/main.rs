@@ -45,6 +45,9 @@ USAGE:
     angry-box ssh inspect --addr A --user U --key K [--sudo] [--file PATH]
                                                   инспект ноды: sing-box/AWG/xray/caddy/
                                                   x-ui/pumbax-тулзы → обновление знаний
+    angry-box ssh add-node --addr A --user U --key K [--sudo] [--file PATH]
+                                                  добавить ноду в стор + инспект
+                                                  (знания об утилитах — сразу)
     angry-box ssh adopt-panel --addr A --user U --key K [--node ID] [--sudo] [--file PATH]
                                                   adopted: скачает БД 3x-ui/lucx-ui и
                                                   импортирует инбаунды/клиентов/правила
@@ -86,6 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "ssh" => match args.get(1).map(String::as_str) {
             Some("probe") => ssh_probe(&args).await,
             Some("inspect") => ssh_inspect(&args).await,
+            Some("add-node") => ssh_add_node(&args).await,
             Some("adopt-panel") => ssh_adopt_panel(&args).await,
             Some("install-caddy") => ssh_install_caddy(&args).await,
             Some("apply") => ssh_apply(&args).await,
@@ -547,6 +551,63 @@ fn bot_config(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// ssh add-node: порт Go `host add` — Host+NodeInfo в стор, затем инспект
+/// сразу наполняет знания (утилиты). ID = --id или addr.
+async fn ssh_add_node(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = flag(args, "--addr").unwrap_or_default();
+    let user = flag(args, "--user").unwrap_or_else(|| "root".into());
+    let key = flag(args, "--key").unwrap_or_default();
+    let sudo = args.iter().any(|a| a == "--sudo");
+    if addr.is_empty() || key.is_empty() {
+        usage();
+    }
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    let mut sf = match store::read_store_typed(&sp) {
+        Ok((sf, _)) => sf,
+        Err(_) => model::StoreFile::new(),
+    };
+    let id = flag(args, "--id").unwrap_or_else(|| addr.clone());
+    if sf.node_infos.iter().any(|n| n.host.id == id || n.host.addr == addr) {
+        return Err(format!("нода {addr} уже в сторе (id={id})").into());
+    }
+    sf.hosts.0.push(model::Host {
+        id: id.clone(),
+        addr: addr.clone(),
+        user: user.clone(),
+        key_path: key.clone(),
+    });
+    sf.node_infos.0.push(model::NodeInfo {
+        host: model::Host {
+            id: id.clone(),
+            addr: addr.clone(),
+            user: user.clone(),
+            key_path: key.clone(),
+        },
+        use_sudo: sudo,
+        ..Default::default()
+    });
+    store::write_store_file(&sp, &sf)?;
+    println!("нода добавлена: id={id} addr={addr} user={user}");
+
+    // Инспект сразу: знания об утилитах (философия п.3).
+    let cred = ssh::resolve_credential(&key, &sf.settings.as_ref().map(|s| s.ssh_keys.clone()).unwrap_or_default())?;
+    let mut client = ssh::SshClient::connect(&addr, &user, &cred, Box::new(ssh::StoreGate { store: Arc::new(Mutex::new(sf.clone())) })).await?;
+    let report = inspect::inspect_node(&mut client, sudo, &addr).await;
+    client.close().await;
+    let report = report?;
+    print_inspect_report(&report);
+    let added = {
+        let mut sf = sf;
+        let n = inspect::apply_knowledge(&mut sf, &addr, &report);
+        store::write_store_file(&sp, &sf)?;
+        n
+    };
+    println!("знания обновлены: {added} утилит(а) в NodeInfo {id}");
+    Ok(())
+}
+
 /// subs push: пуш подписок всех юзеров на одну ноду (caddy раздаёт
 /// /sub/<token> из /opt/angry-box/sub). Чистая wiring-функция шага 9.
 async fn subs_push(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -718,13 +779,28 @@ async fn ssh_probe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }));
 
     let cred = ssh::resolve_credential(&key, &sf.lock().unwrap().settings.as_ref().map(|s| s.ssh_keys.clone()).unwrap_or_default())?;
-    let mut client = ssh::SshClient::connect(
+    // connect(): TOFU-отказ приходит именно отсюда — сохраняем first-seen ДО
+    // прокидывания ошибки (живой баг n1: `?` выше выходил раньше записи).
+    let mut client = match ssh::SshClient::connect(
         &addr,
         &user,
         &cred,
         Box::new(ssh::StoreGate { store: sf.clone() }),
     )
-    .await?;
+    .await
+    {
+        Ok(c) => c,
+        Err(ssh::SshError::HostKey(hk)) => {
+            store::write_store_file(&sp, &sf.lock().unwrap())?;
+            if hk.changed {
+                eprintln!("ОТКАЗ: ключ сервера ИЗМЕНИЛСЯ. {hk}");
+            } else {
+                eprintln!("ОТКАЗ (TOFU): ключ не подтверждён. {hk}\nПодтверди отпечаток в UI (или trusted=true в стор-записи known_hosts) и повтори.");
+            }
+            return Err(hk.into());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let out = client.run("uname -a && sing-box version 2>/dev/null | head -1", std::time::Duration::from_secs(15)).await;
     client.close().await;
     match out {
