@@ -173,6 +173,156 @@ rm -rf /tmp/sing-box-install\n"
 /// Полный деплой ноды (Go: deployOptsAndClient): dirs+cert (best-effort) →
 /// бинарь (если не наш) → systemd unit → минимальный конфиг → reload+enable+
 /// restart → verify. Конфиг потом заменяет applier::push_config.
+// ─── Self-install (п.4: установка панели на сервер через SSH) ────────────────
+
+/// Stable-имена релизных артефактов v2: `ssh install-self` качает по
+/// /releases/latest/download/ URL без знания версии. env ANGRY_SELF_URL
+/// перекрывает (зеркала, тестовые сборки).
+pub fn v2_tarball_url(go_arch: &str) -> String {
+    if let Ok(u) = std::env::var("ANGRY_SELF_URL") {
+        if !u.trim().is_empty() {
+            return u.trim().to_string();
+        }
+    }
+    format!(
+        "https://github.com/AlexeyLCP/angry-box/releases/latest/download/angry-box-v2-linux-{go_arch}.tar.gz"
+    )
+}
+
+pub fn v2_checksum_url() -> String {
+    if let Ok(u) = std::env::var("ANGRY_SELF_CHECKSUM_URL") {
+        if !u.trim().is_empty() {
+            return u.trim().to_string();
+        }
+    }
+    "https://github.com/AlexeyLCP/angry-box/releases/latest/download/angry-box-v2-checksums.txt"
+        .to_string()
+}
+
+pub const V2_UNIT: &str = r#"[Unit]
+Description=angry-box v2 — панель-швейцарский нож (SSH-конфигуратор, бот, подписки)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/var/lib/angry-box
+ExecStart=/usr/local/bin/angry-box serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target
+"#;
+
+/// Установка/обновление панели v2 на сервер: тарболл из релиза (sha256
+/// fail-closed по checksums-файлу релиза) → /usr/local/bin/angry-box →
+/// systemd unit → enable+start. Store: /var/lib/angry-box (headless-инстанс,
+/// доступ извне через реле или ssh -L).
+pub async fn install_self<P: Prober + Send>(
+    p: &mut P,
+    use_sudo: bool,
+) -> Result<Vec<String>, SshError> {
+    let mut rep = Vec::new();
+
+    // 0. arch (fail-closed: только amd64/arm64)
+    let (arch_out, _, _) = p.probe("uname -m", Duration::from_secs(30)).await?;
+    let go_arch = arch_to_go_arch(&arch_out);
+    if go_arch != "amd64" && go_arch != "arm64" {
+        return Err(SshError::Ssh(format!(
+            "angry-box v2 ставится только на amd64/arm64 — нода \"{}\"",
+            arch_out.trim()
+        )));
+    }
+
+    // 1. каталог + бинарь из релиза (sha256 fail-closed)
+    p.probe(
+        &sudo_bash(use_sudo, "mkdir -p /usr/local/bin /var/lib/angry-box /tmp/ab-self"),
+        Duration::from_secs(30),
+    )
+    .await?;
+    let tar_url = v2_tarball_url(&go_arch);
+    let sum_url = v2_checksum_url();
+    let script = format!(
+        "set -e\ncd /tmp/ab-self\n\
+if ! curl -fsSL --connect-timeout 15 '{sum_url}' -o v2-checksums.txt; then echo 'ERROR: checksums download failed' >&2; exit 1; fi\n\
+if ! curl -fsSL --connect-timeout 15 '{tar_url}' -o v2.tar.gz; then echo 'ERROR: tarball download failed' >&2; exit 1; fi\n\
+grep 'angry-box-v2-linux-{go_arch}.tar.gz' v2-checksums.txt | sha256sum -c -\n\
+tar -xzf v2.tar.gz\n\
+install -m 0755 angry-box-v2-linux-{go_arch}/angry-box /usr/local/bin/angry-box\n\
+rm -rf /tmp/ab-self\n"
+    );
+    let (_, stderr, exit) = p
+        .probe(&sudo_bash(use_sudo, &script), Duration::from_secs(600))
+        .await?;
+    if exit != 0 {
+        return Err(SshError::Ssh(format!(
+            "self-install download (exit {exit}) {stderr}"
+        )));
+    }
+    rep.push(format!(
+        "бинарь angry-box v2 установлен ({go_arch}, sha256 verified)"
+    ));
+
+    // 2. systemd unit (sudo: tmp + cp)
+    upload_priv_unit(p, use_sudo).await?;
+    rep.push("systemd unit angry-box.service установлен".into());
+
+    // 3. enable + start + verify
+    p.probe(
+        &sudo_bash(
+            use_sudo,
+            "systemctl daemon-reload && systemctl enable angry-box.service && systemctl restart angry-box.service",
+        ),
+        Duration::from_secs(60),
+    )
+    .await?;
+    let (active, _, _) = p
+        .probe(
+            &priv_cmd(use_sudo, "systemctl is-active angry-box.service"),
+            Duration::from_secs(30),
+        )
+        .await?;
+    if active.trim() != "active" {
+        let (_, stderr, _) = p
+            .probe(
+                &priv_cmd(
+                    use_sudo,
+                    "journalctl -u angry-box.service -n 15 --no-pager 2>/dev/null",
+                ),
+                Duration::from_secs(30),
+            )
+            .await?;
+        return Err(SshError::Ssh(format!(
+            "angry-box.service не поднялся\n{stderr}"
+        )));
+    }
+    rep.push(
+        "angry-box.service активен (панель http://127.0.0.1:8080, store /var/lib/angry-box)".into(),
+    );
+    rep.push("пароль первого запуска: journalctl -u angry-box | grep PANEL_PASSWORD".into());
+    rep.push("доступ извне: реле через панель-ноду caddy (panel.<домен>) или ssh -L 8080:127.0.0.1:8080".into());
+    Ok(rep)
+}
+
+async fn upload_priv_unit<P: Prober + Send>(p: &mut P, use_sudo: bool) -> Result<(), SshError> {
+    if use_sudo {
+        p.upload(V2_UNIT, "/tmp/angry-box.service", 0o644).await?;
+        p.probe(
+            &sudo_bash(
+                true,
+                "cp /tmp/angry-box.service /etc/systemd/system/angry-box.service && rm -f /tmp/angry-box.service",
+            ),
+            Duration::from_secs(30),
+        )
+        .await?;
+    } else {
+        p.upload(V2_UNIT, "/etc/systemd/system/angry-box.service", 0o644).await?;
+    }
+    Ok(())
+}
+
 pub async fn deploy_singbox<P: Prober + Send>(
     p: &mut P,
     use_sudo: bool,

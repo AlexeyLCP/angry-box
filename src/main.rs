@@ -57,6 +57,11 @@ USAGE:
                                                   «спинной мозг» ноды: caddy + юнит +
                                                   Caddyfile (подписки /sub + реле
                                                   панели); требует свободные 80/443
+    angry-box ssh install-self --addr A --user U --key K [--sudo] [--file PATH]
+                                                  установить ПАНЕЛЬ v2 на сервер
+                                                  (headless-инстанс: systemd unit,
+                                                  store /var/lib/angry-box; доступ
+                                                  извне — реле или ssh -L)
     angry-box ssh apply --addr A --user U --key K --config F [--sudo] [--file PATH]
                                                   деплой sing-box конфига: backup →
                                                   upload → check → restart → probe,
@@ -95,6 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("add-node") => ssh_add_node(&args).await,
             Some("adopt-panel") => ssh_adopt_panel(&args).await,
             Some("install-caddy") => ssh_install_caddy(&args).await,
+            Some("install-self") => ssh_install_self(&args).await,
             Some("apply") => ssh_apply(&args).await,
             Some("replace-panel") => ssh_replace_panel(&args).await,
             _ => usage(),
@@ -678,6 +684,53 @@ async fn subs_push(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "подписки записаны на {addr}: {written} файлов в {} (caddy раздаёт /sub/<token>)",
         caddy::SUB_DIR
+    );
+    Ok(())
+}
+
+/// ssh install-self: установка панели v2 на сервер (п.4 — headless-инстанс:
+/// systemd unit + store /var/lib/angry-box; доступ извне через реле или
+/// ssh -L). Тарболл из релиза, sha256 fail-closed.
+async fn ssh_install_self(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = flag(args, "--addr").unwrap_or_default();
+    let user = flag(args, "--user").unwrap_or_else(|| "root".into());
+    let key = flag(args, "--key").unwrap_or_default();
+    let sudo = args.iter().any(|a| a == "--sudo");
+    if addr.is_empty() || key.is_empty() {
+        usage();
+    }
+    let sp: PathBuf = flag(args, "--file")
+        .map(PathBuf::from)
+        .unwrap_or_else(store::default_store_path);
+    let sf = Arc::new(Mutex::new(match store::read_store_typed(&sp) {
+        Ok((sf, _)) => sf,
+        Err(_) => model::StoreFile::new(),
+    }));
+    let cred = ssh::resolve_credential(
+        &key,
+        &sf.lock()
+            .unwrap()
+            .settings
+            .as_ref()
+            .map(|s| s.ssh_keys.clone())
+            .unwrap_or_default(),
+    )?;
+    let mut client = ssh::SshClient::connect(
+        &addr,
+        &user,
+        &cred,
+        Box::new(ssh::StoreGate { store: sf.clone() }),
+    )
+    .await?;
+    let report = install::install_self(&mut client, sudo).await;
+    client.close().await;
+    let report = report?;
+    for line in &report {
+        println!("  • {line}");
+    }
+    println!(
+        "головной инстанс установлен на {addr}. Это ОТДЕЛЬНЫЙ store (/var/lib/angry-box) — \
+добавляй ноды в нём или скопируй свой store.json в /var/lib/angry-box/."
     );
     Ok(())
 }
