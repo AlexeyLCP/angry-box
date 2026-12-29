@@ -547,6 +547,7 @@ fn node_tab_protocols(n: &crate::model::NodeInfo, lang: Lang) -> String {
 <select name=\"awg_version\" class=\"select select-bordered w-full\">\
 <option value=\"2\">2.0 (kernel+CPS)</option>\
 <option value=\"1.5\">1.5 (legacy)</option>\
+<option value=\"3\">3.0 (userspace)</option>\
 </select></div>\
 <div><label class=\"label\"><span class=\"label-text\">{} (awg)</span></label>\
 <select name=\"preset\" class=\"select select-bordered w-full\">\
@@ -778,11 +779,13 @@ pub fn build_standalone_inbound(
             );
         }
         "awg" => {
-            // kernel AWG: материал (ключи/адрес/сид) генерит
-            // ensure_inbound_awg_material на деплое
-            if !matches!(awg_version.trim(), "1.5" | "2") {
+            // kernel AWG (1.5/2): материал (ключи/адрес/сид) генерит
+            // ensure_inbound_awg_material на деплое. v3 — userspace fallback:
+            // sing-box `type:"awg"` endpoint (амнезия без HPK; kernel HPK —
+            // отдельный под-срез).
+            if !matches!(awg_version.trim(), "1.5" | "2" | "3") {
                 return Err(format!(
-                    "AWG версия \"{awg_version}\" не поддерживается формой: 1.5/2 (v3 kernel HPK — отдельный под-срез)"
+                    "AWG версия \"{awg_version}\" не поддерживается формой: 1.5/2/3"
                 ));
             }
             ib.awg_version = Some(awg_version.trim().to_string());
@@ -1145,10 +1148,16 @@ async fn node_apply_merged(
         let content = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
         let n_in = node.inbounds.len();
 
-        // AWG-инбаунды → kernel awg-quick .conf (TUN-overlay уже в sing-box cfg).
+        // AWG-инбаунды 1.5/2 → kernel awg-quick .conf (TUN-overlay уже в
+        // sing-box cfg). v3 — userspace endpoint в sing-box конфиге: kernel
+        // conf не нужен.
         let node_ip = crate::chains::extract_host(&node.host.addr);
         let mut awg_files = Vec::new();
-        for ib in node.inbounds.iter().filter(|ib| ib.protocol == "awg") {
+        for ib in node
+            .inbounds
+            .iter()
+            .filter(|ib| ib.protocol == "awg" && ib.effective_awg_version() != "3")
+        {
             let mut ibc = ib.clone();
             crate::awg::ensure_inbound_awg_material(&mut ibc)?;
             let awg_users: Vec<&crate::model::User> = users
@@ -1173,6 +1182,14 @@ async fn node_apply_merged(
             }
             let _ = crate::store::write_store_file(&st.store_path, &sf);
         }
+        // Свежая нода: AmneziaWG ставится до пуша (skip если capable).
+        let awg_msg = if awg_files.is_empty() {
+            String::new()
+        } else {
+            crate::awg_install::ensure_awg_module(&mut client, use_sudo)
+                .await
+                .map_err(|e| e.to_string())?
+        };
         let msg = if awg_files.is_empty() {
             crate::applier::push_config(&mut client, &content, use_sudo)
                 .await
@@ -1183,7 +1200,7 @@ async fn node_apply_merged(
                 .map_err(|e| e.to_string())?
         };
         client.close().await;
-        Ok(vec![format!("inbounds: {n_in}; awg confs: {}; {}", awg_files.len(), msg)])
+        Ok(vec![format!("inbounds: {n_in}; awg confs: {}; {}{}", awg_files.len(), msg, if awg_msg.is_empty() { String::new() } else { format!("; {awg_msg}") })])
     }
     .await;
     node_op_result_page(&lang, &id, &t(lang, "node.apply_merged"), result)
@@ -1783,7 +1800,14 @@ async fn chain_deploy(
                 .map_err(|e| format!("node {}: {e}", node.id))?;
             // AWG-цепь на entry: kernel awg0.conf (multi-peer юзеры) рядом с
             // sing-box конфигом — push с бэкапом/rollback обеих прослоек.
+            // Свежая нода: AmneziaWG ставится до пуша (skip если capable).
             let deploy_res = if !awg_files.is_empty() {
+                let awg_msg = crate::awg_install::ensure_awg_module(&mut client, false)
+                    .await
+                    .map_err(|e| format!("node {}: {e}", node.id))?;
+                if !awg_msg.is_empty() {
+                    report.push(format!("{}: {awg_msg}", node.id));
+                }
                 crate::applier::push_config_with_awg(&mut client, &content, &awg_files, false)
                     .await
             } else {
@@ -2426,14 +2450,16 @@ mod tests {
         let ib = build_standalone_inbound("mieru", 20101, "", "2", "bedrock").unwrap();
         assert!(s(&ib.server_priv_key).is_empty());
         assert!(s(&ib.uuid).is_empty());
-        // awg: версия 2 + пресет в obfuscation; v3 отказ
+        // awg: версия 2 + пресет в obfuscation; v3 — userspace fallback (ок)
         let ib = build_standalone_inbound("awg", 51841, "", "2", "java").unwrap();
         assert_eq!(s(&ib.awg_version), "2");
         assert_eq!(s(&ib.obfuscation), "java");
         assert!(s(&ib.server_priv_key).is_empty(), "материал — на деплое (ensure)");
-        assert!(build_standalone_inbound("awg", 51841, "", "3", "bedrock")
+        let ib3 = build_standalone_inbound("awg", 51843, "", "3", "bedrock").unwrap();
+        assert_eq!(s(&ib3.awg_version), "3", "v3 userspace — разрешён");
+        assert!(build_standalone_inbound("awg", 51841, "", "4", "bedrock")
             .unwrap_err()
-            .contains("под-срез"));
+            .contains("не поддерживается"));
         // валидация
         assert!(build_standalone_inbound("vless-reality", 0, "", "2", "bedrock").is_err());
         assert!(build_standalone_inbound("vless-reality", 70000, "", "2", "bedrock").is_err());

@@ -807,6 +807,11 @@ pub fn users_by_inbound<'a>(
                         !crate::model::s(&u.trusttunnel_username).is_empty()
                             && !crate::model::s(&u.trusttunnel_password).is_empty()
                     }
+                    // AWG-пиры (userspace v3 endpoint): юзеры с AWG-кредами
+                    "awg" => {
+                        !crate::model::s(&u.awg_public_key).is_empty()
+                            && !crate::model::s(&u.awg_address).is_empty()
+                    }
                     _ => false,
                 }
             })
@@ -1005,13 +1010,36 @@ pub fn generate_merged_node(
 ) -> Result<SingboxConfig, String> {
     let by_tag = users_by_inbound(&node.inbounds, users);
     let mut inbounds: Vec<serde_json::Value> = Vec::new();
+    let mut endpoints: Vec<serde_json::Value> = Vec::new();
     let mut awg_kernel = false;
 
+    let node_ip = node.host.addr.split(':').next().unwrap_or(&node.host.addr).to_string();
     for (i, ib) in node.inbounds.0.iter().enumerate() {
         let tag = inbound_tag(ib, i);
         match ib.protocol.as_str() {
             "awg" => {
-                awg_kernel = true; // TUN-overlay на ноде, peers в awg0.conf
+                if ib.effective_awg_version() == "3" {
+                    // AWG3 userspace fallback: endpoint терминирует протокол
+                    // сам — kernel/TUN/awg0.conf не нужны. Пиры — юзеры с
+                    // AWG-кредами (не через by_tag: легаси-инбаунды без тега
+                    // там намеренно пусты).
+                    let uusers: Vec<&crate::model::User> = users
+                        .iter()
+                        .filter(|u| {
+                            u.active
+                                && !crate::model::s(&u.awg_public_key).is_empty()
+                                && !crate::model::s(&u.awg_address).is_empty()
+                        })
+                        .collect();
+                    endpoints.push(crate::awg::build_userspace_awg_endpoint(
+                        ib,
+                        &tag,
+                        &node_ip,
+                        &uusers,
+                    )?);
+                } else {
+                    awg_kernel = true; // TUN-overlay на ноде, peers в awg0.conf
+                }
             }
             "mtproxy" => {
                 if !mtproxy_users.is_empty() {
@@ -1064,7 +1092,7 @@ pub fn generate_merged_node(
         // а final=dns-chain на цепи — bootstrap-цикл (Go: final = dns-direct).
         // Без DNS нет и default_domain_resolver (Go: "stays empty").
         dns: None,
-        endpoints: Vec::new(),
+        endpoints,
         inbounds,
         outbounds,
         route: {
@@ -1103,6 +1131,50 @@ mod tests {
             short_id: Some("SID1".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn awg3_userspace_endpoint_fallback() {
+        // v3 инбаунд → sing-box `type:"awg"` endpoint (userspace), БЕЗ TUN
+        let mut ib3 = ib("awg", 51843);
+        ib3.awg_version = Some("3".into());
+        crate::awg::ensure_inbound_awg_material(&mut ib3).unwrap();
+        let u = User {
+            active: true,
+            protocols: crate::model::List(vec!["awg".into()]),
+            awg_public_key: Some("PUB1_AAAA=".into()),
+            awg_address: Some("10.8.0.2/32".into()),
+            ..Default::default()
+        };
+        let node = NodeInfo {
+            host: Host { addr: "1.2.3.4:22".into(), ..Default::default() },
+            inbounds: crate::model::List(vec![ib3]),
+            ..Default::default()
+        };
+        let cfg = generate_merged_node(&node, &[u], &[], &RoutingPlan::default(), "").unwrap();
+        assert_eq!(cfg.endpoints.len(), 1, "userspace endpoint");
+        assert!(!cfg.inbounds.iter().any(|v| v["type"] == "tun"), "TUN не нужен");
+        let j = serde_json::to_value(&cfg).unwrap();
+        let ep = &j["endpoints"][0];
+        assert_eq!(ep["type"], "awg");
+        assert_eq!(ep["listen_port"], 51843);
+        assert_eq!(ep["address"][0], "10.8.0.1/32", "подсеть → хост/32 (Go awgEndpointServerAddress)");
+        assert_eq!(ep["peers"][0]["public_key"], "PUB1_AAAA=");
+        assert_eq!(ep["peers"][0]["allowed_ips"][0], "10.8.0.2/32");
+        assert!(ep.get("header_protection_key").is_none(), "HPK — отдельный под-срез");
+        assert!(ep["jc"].is_i64(), "амнезия из сида инбаунда");
+        // kernel-версии (1.5/2) — по-прежнему TUN, без endpoints
+        let mut ib2 = ib("awg", 51841);
+        ib2.awg_version = Some("2".into());
+        crate::awg::ensure_inbound_awg_material(&mut ib2).unwrap();
+        let node2 = NodeInfo {
+            host: Host { addr: "1.2.3.4:22".into(), ..Default::default() },
+            inbounds: crate::model::List(vec![ib2]),
+            ..Default::default()
+        };
+        let cfg2 = generate_merged_node(&node2, &[], &[], &RoutingPlan::default(), "").unwrap();
+        assert_eq!(cfg2.endpoints.len(), 0);
+        assert!(cfg2.inbounds.iter().any(|v| v["type"] == "tun"), "kernel путь: TUN");
     }
 
     #[test]

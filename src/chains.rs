@@ -1686,6 +1686,104 @@ mod live {
         println!("restore: {msg}");
     }
 
+    /// AWG3 userspace fallback живьём: v3 инбаунд → sing-box `type:"awg"`
+    /// endpoint (51844), kernel awg0 (51841) остаётся живым; restore.
+    #[tokio::test]
+    #[ignore]
+    async fn live_awg3_userspace_e2e() {
+        if std::env::var("ANGRY_LIVE_ADDR").is_err() {
+            eprintln!("SKIP: ANGRY_LIVE_ADDR не задан");
+            return;
+        }
+        let (mut client, sf) = connect_live().await;
+        let node = sf
+            .node_infos
+            .iter()
+            .find(|n| n.host.addr.split(':').next() == Some(std::env::var("ANGRY_LIVE_ADDR").unwrap().as_str()))
+            .expect("live-нода в сторе")
+            .clone();
+        let users_all = sf.users.0.clone();
+
+        // 1. v3 standalone inbound (материал ensured на клоне)
+        let mut ib3 =
+            crate::web::build_standalone_inbound("awg", 51844, "", "3", "bedrock").unwrap();
+        crate::awg::ensure_inbound_awg_material(&mut ib3).unwrap();
+        // юзер с AWG-кредами → пир endpoint'а
+        let mut u = users_all
+            .iter()
+            .find(|x| x.name == "awg-tester")
+            .expect("юзер awg-tester")
+            .clone();
+        crate::usersvc::ensure_user_creds(&mut u);
+        crate::usersvc::ensure_user_awg_address(&mut u, &[], "");
+
+        // 2. merged конфиг: v3 endpoint + kernel awg0 (TUN) + mieru
+        let mut node2 = node.clone();
+        node2.inbounds.0.push(ib3.clone());
+        let cfg = crate::singbox::generate_merged_node(
+            &node2,
+            &users_all,
+            &[],
+            &crate::singbox::RoutingPlan::default(),
+            "",
+        )
+        .unwrap();
+        assert_eq!(cfg.endpoints.len(), 1, "v3 → userspace endpoint");
+        let content = serde_json::to_string_pretty(&cfg).unwrap();
+
+        // 3. push: sing-box конфиг + kernel awg0 из стора (перезакатывается)
+        let node_ip = node.host.addr.split(':').next().unwrap_or(&node.host.addr);
+        let mut ib0 = node
+            .inbounds
+            .iter()
+            .find(|ib| ib.protocol == "awg")
+            .expect("kernel AWG-инбаунд в сторе")
+            .clone();
+        crate::awg::ensure_inbound_awg_material(&mut ib0).unwrap();
+        let awg_peers: Vec<&crate::model::User> = users_all
+            .iter()
+            .filter(|x| x.protocols.iter().any(|p| p == "awg"))
+            .collect();
+        let awg0 = crate::awg::inbound_server_conf(
+            &ib0,
+            node_ip,
+            &awg_peers,
+            "awg0",
+            crate::singbox::TUN_INTERFACE_NAME,
+        )
+        .unwrap();
+        let files = vec![crate::applier::AwgConfFile {
+            path: format!("{}/awg0.conf", crate::applier::AWG_CONF_DIR),
+            service: "awg-quick@awg0".into(),
+            content: awg0,
+        }];
+        let msg = crate::applier::push_config_with_awg(&mut client, &content, &files, false)
+            .await
+            .unwrap();
+        println!("push v3: {msg}");
+
+        // 4. верификация: sing-box активен, userspace endpoint слушает 51844,
+        //    kernel awg0 на месте
+        let d = std::time::Duration::from_secs(30);
+        let (sb, _, _) = client.probe("systemctl is-active sing-box", d).await.unwrap();
+        assert_eq!(sb.trim(), "active", "sing-box принял userspace endpoint");
+        let (port, _, _) = client
+            .probe("ss -ulnp 2>/dev/null | grep -c 51844", d)
+            .await
+            .unwrap();
+        assert!(port.trim().parse::<i32>().unwrap() >= 1, "v3 endpoint слушает UDP 51844");
+        let (awg0up, _, _) = client
+            .probe("systemctl is-active awg-quick@awg0", d)
+            .await
+            .unwrap();
+        assert_eq!(awg0up.trim(), "active", "kernel awg0 не пострадал");
+        println!("v3 userspace endpoint живой (UDP 51844), kernel awg0 не тронут");
+
+        // 5. restore: merged без v3 + kernel awg0
+        restore_standalone(&mut client, &node).await;
+        client.close().await;
+    }
+
     /// Exit-серверный conf живьём: kernel принимает awg0.conf exit-ноды
     /// (10.11.0.1/24, единственный peer-балансер, MASQUERADE обеих подсетей),
     /// после — restore standalone-материала.

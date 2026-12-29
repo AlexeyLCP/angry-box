@@ -844,6 +844,56 @@ iptables -D FORWARD -o awg0 -j ACCEPT 2>/dev/null || true\n"
     b
 }
 
+/// Userspace AWG endpoint (AWG3 fallback): sing-box `type:"awg"` терминирует
+/// протокол сам — kernel-модуль и awg-quick не участвуют, TUN-overlay и
+/// awg0.conf не нужны. Порт buildAWGUserInboundMultiAddr: амнезия (Jc/S/H/I)
+/// из сида инбаунда, peers — юзеры с AWG-кредами (плейсхолдер, когда юзеров
+/// ещё нет — конфиг должен остаться валидным для sing-box).
+/// AWG3 HPK-поля НЕ пишутся: нужен AWG3-extended sing-box на ноде —
+/// kernel/HPK под-срез отдельный (громкий отказ вместо silent-поломки).
+pub fn build_userspace_awg_endpoint(
+    ib: &crate::model::NodeInbound,
+    tag: &str,
+    node_ip: &str,
+    users: &[&crate::model::User],
+) -> Result<serde_json::Value, String> {
+    let amnezia = inbound_amnezia_options(ib, node_ip)?;
+    let mut peers: Vec<serde_json::Value> = users
+        .iter()
+        .filter(|u| !s(&u.awg_public_key).is_empty() && !s(&u.awg_address).is_empty())
+        .map(|u| {
+            serde_json::json!({
+                "public_key": s(&u.awg_public_key),
+                "preshared_key": s(&u.awg_preshared_key),
+                "allowed_ips": [s(&u.awg_address)],
+            })
+        })
+        .collect();
+    if peers.is_empty() {
+        // Нет юзеров с кредами: плейсхолдер, чтобы sing-box принял конфиг;
+        // заменится реальным пиром, как только юзер получит AWG-креды.
+        peers.push(serde_json::json!({"public_key": "CLIENT_PUBLIC_KEY_HERE", "allowed_ips": ["10.8.0.2/32"]}));
+    }
+    // Адрес сервера: /24-подсеть инбаунда → хост/32 (endpoint владеет одним
+    // адресом; Go awgEndpointServerAddress — иначе сервер и пиры на разных /24).
+    let raw = s(&ib.awg_server_address);
+    let host = raw.split('/').next().unwrap_or("").trim();
+    let server_addr = if host.is_empty() { "10.8.0.1/32".to_string() } else { format!("{host}/32") };
+    Ok(serde_json::json!({
+        "type": "awg",
+        "tag": tag,
+        "mtu": 1420,
+        "address": [server_addr],
+        "private_key": s(&ib.server_priv_key),
+        "listen_port": ib.port,
+        "jc": amnezia.jc, "jmin": amnezia.jmin, "jmax": amnezia.jmax,
+        "s1": amnezia.s1, "s2": amnezia.s2, "s3": amnezia.s3, "s4": amnezia.s4,
+        "h1": amnezia.h1, "h2": amnezia.h2, "h3": amnezia.h3, "h4": amnezia.h4,
+        "i1": amnezia.i1, "i2": amnezia.i2, "i3": amnezia.i3, "i4": amnezia.i4, "i5": amnezia.i5,
+        "peers": peers,
+    }))
+}
+
 // ─── Сборка конфига AmneziaOptions инбаунда из персистентного материала ──────
 pub fn inbound_amnezia_ref(
     ib: &crate::model::NodeInbound,

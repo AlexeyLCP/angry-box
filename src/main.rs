@@ -6,6 +6,7 @@
 
 mod applier;
 mod awg;
+mod awg_install;
 mod bot;
 mod caddy;
 mod chains;

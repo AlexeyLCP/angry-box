@@ -168,6 +168,7 @@ jobs:
             release/checksums-sha256.txt
             release/SHA256SUMS
             release/angry-box-v2-*
+            deps/amneziawg-src.tar.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
