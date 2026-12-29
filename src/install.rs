@@ -248,7 +248,9 @@ pub async fn install_self<P: Prober + Send>(
         "set -e\ncd /tmp/ab-self\n\
 if ! curl -fsSL --connect-timeout 15 '{sum_url}' -o v2-checksums.txt; then echo 'ERROR: checksums download failed' >&2; exit 1; fi\n\
 if ! curl -fsSL --connect-timeout 15 '{tar_url}' -o v2.tar.gz; then echo 'ERROR: tarball download failed' >&2; exit 1; fi\n\
-grep 'angry-box-v2-linux-{go_arch}.tar.gz' v2-checksums.txt | sha256sum -c -\n\
+expected=$(grep 'angry-box-v2-linux-{go_arch}.tar.gz' v2-checksums.txt | awk '{{print $1}}')\n\
+[ -n \"$expected\" ] || {{ echo 'ERROR: checksum entry not found' >&2; exit 1; }}\n\
+echo \"$expected  v2.tar.gz\" | sha256sum -c -\n\
 tar -xzf v2.tar.gz\n\
 install -m 0755 angry-box-v2-linux-{go_arch}/angry-box /usr/local/bin/angry-box\n\
 rm -rf /tmp/ab-self\n"
