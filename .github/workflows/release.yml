@@ -70,8 +70,23 @@ jobs:
       - name: Install packaging tools (upx, qemu-user-static)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq upx-ucl qemu-user-static || \
-            sudo apt-get install -y -qq upx qemu-user-static
+          # upx: сжатие роутерных пакетов; build-ipk.sh сам умеет работать
+          # без него (command -v guard) — отсутствие не фейлит релиз.
+          sudo apt-get install -y -qq upx-ucl || sudo apt-get install -y -qq upx || \
+            echo "WARN: upx недоступен — .ipk пойдут без сжатия"
+          # qemu-user-static: пропал из apt-репо раннера ("no installation
+          # candidate" — так упали релизы v0.10.0 и v0.11.0). Стандартный
+          # обход: OCI-образ multiarch/qemu-user-static — его entrypoint
+          # кладёт статические qemu-*-static в /usr/bin хоста и регистрирует
+          # binfmt_misc. Если и это недоступно — smoke-test ниже сам скипнет.
+          if ! sudo apt-get install -y -qq qemu-user-static; then
+            if docker pull multiarch/qemu-user-static && \
+               sudo docker run --rm --privileged multiarch/qemu-user-static --reset -p yes; then
+              echo "qemu-user-static установлен из OCI-образа multiarch"
+            else
+              echo "WARN: qemu недоступен — smoke-test роутерных бинарей будет пропущен" > /tmp/no-qemu
+            fi
+          fi
 
       - name: Build router .ipk packages (Keenetic + OpenWrt, stripped + UPX)
         run: make build-router-ipk
@@ -81,6 +96,10 @@ jobs:
 
       - name: Smoke-test router binaries under qemu-user
         run: |
+          if [ -f /tmp/no-qemu ] || ! command -v qemu-mipsel-static >/dev/null 2>&1; then
+            echo "SKIP: qemu-user-static недоступен — smoke-test пропущен (пакеты собраны, но не прогнаны под эмуляцией)"
+            exit 0
+          fi
           set -e
           qemu-mipsel-static dist/angry-box-mipsel-3.4-kn version
           qemu-mips-static   dist/angry-box-mips-3.4-kn version
