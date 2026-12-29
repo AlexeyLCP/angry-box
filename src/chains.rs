@@ -287,6 +287,23 @@ pub fn render_chain_node(
     // AWG-цепь: юзеры приходят через kernel awg0 (awg-quick) — sing-box
     // рендерит только TUN-overlay, трафик уходит в транспортный аутбаунд.
     let awg_entry = index == 0 && user_protocol == crate::model::USER_PROTOCOL_AWG;
+    // Exit-нода: не транзит и не линейный хоп — её awg0 принимает туннель
+    // балансера (kernel), sing-box несёт только standalone-материал.
+    let is_exit = index > 0 && node.role.as_deref() == Some(crate::model::NODE_ROLE_EXIT);
+    // Multi-exit балансер: TUN-трафик разносится по kernel awg-exit-nX
+    // (direct outbounds с bind_interface, fallback-группа при ≥2 выходах).
+    let balancer = awg_entry && !node.exit_targets.is_empty();
+    let exit_ifaces: Vec<String> = node
+        .exit_awg_links
+        .iter()
+        .filter_map(|l| l.interface_name.clone())
+        .filter(|x| !x.is_empty())
+        .collect();
+    let balancer_tag = if exit_ifaces.len() >= 2 {
+        format!("{}-balancer", node.id)
+    } else {
+        String::new()
+    };
 
     // Вход юзера (entry) — VLESS-цепи; AWG-цепи: kernel awg0 + TUN на ноде.
     if index == 0 && !awg_entry {
@@ -298,7 +315,7 @@ pub fn render_chain_node(
     }
 
     // Транспортный inbound от предыдущей ноды.
-    if index > 0 {
+    if index > 0 && !is_exit {
         let prev = nodes.get(index - 1);
         let tag = format!("chain-{chain_name}-transport-in");
         let hop = HopParams {
@@ -333,8 +350,10 @@ pub fn render_chain_node(
         }
     }
 
-    // Outbound(ы) к следующей ноде / группе.
-    if index + 1 < nodes.len() {
+    // Outbound(ы) к следующей ноде / группе. Балансер и exit-нода линейно не
+    // ходят: балансер разносит TUN-трафик по awg-exit-nX, exit принимает
+    // туннель балансера ядром.
+    if index + 1 < nodes.len() && !balancer && !is_exit {
         let next = &nodes[index + 1];
         let group = index + 2 < nodes.len(); // после следующей есть ещё — уровень-группа
         let mut member_tags: Vec<String> = Vec::new();
@@ -392,15 +411,19 @@ pub fn render_chain_node(
     }
 
     // AWG-entry: TUN-overlay (kernel awg0 владеет юзерским трафиком; rules
-    // стирят tun-in → транспортный аутбаунд/выход).
+    // стирят tun-in → транспортный аутбаунд/выход). Балансер: include + exit
+    // интерфейсы, forward пуст — route ведёт на balancer-группу/direct-N.
     let mut rules = Vec::new();
     if awg_entry {
+        let mut include = vec!["awg0".to_string()];
+        include.extend(exit_ifaces.iter().cloned());
+        let forward: String = if balancer { String::new() } else { final_out.clone() };
         let (tun_in, tun_out, tun_rules) = crate::singbox::build_awg_tun_overlay(
             crate::singbox::AwgTunOverlayParams {
-                include_interfaces: vec!["awg0".into()],
-                exit_interfaces: vec![],
-                balancer_tag: "",
-                forward_outbound: &final_out.clone(),
+                include_interfaces: include,
+                exit_interfaces: exit_ifaces.clone(),
+                balancer_tag: &balancer_tag,
+                forward_outbound: &forward,
                 auto_redirect: None,
             },
         );
@@ -469,9 +492,91 @@ pub fn merge_chain_into_base(
     }
 }
 
+/// Kernel AWG confs для ОДНОЙ ноды цепи (Go RenderNodeAWGConfs случаи 1-3):
+///   - AWG entry — awg0.conf с пирами-юзерами (multi-peer);
+///   - балансер — то же + клиентские awg-exit-nX.conf к каждому exit;
+///   - exit-нода — awg0.conf, принимающий туннель балансера (MASQUERADE
+///     юзерской подсети и подсети линка — иначе egress молча умирает).
+pub fn chain_node_awg_confs(
+    chain: &Chain,
+    index: usize,
+    chain_users: &[&User],
+) -> Result<Vec<crate::applier::AwgConfFile>, String> {
+    let node = chain.nodes.0.get(index).ok_or("node index out of range")?;
+    if chain.user_protocol.as_deref() != Some(crate::model::USER_PROTOCOL_AWG) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let is_exit = index > 0 && node.role.as_deref() == Some(crate::model::NODE_ROLE_EXIT);
+    if is_exit {
+        // Exit-нода: линк балансера, таргетящий её (без линка — висячий exit,
+        // молча пропускаем: peerless conf трафика не получит)
+        let nodes = chain.all_nodes();
+        let Some(link) = nodes
+            .iter()
+            .flat_map(|x| x.exit_awg_links.iter())
+            .find(|l| l.target_id == node.id)
+        else {
+            return Ok(out);
+        };
+        let port = if node.exit_awg_listen_port > 0 { node.exit_awg_listen_port } else { 52000 };
+        let amnezia = chain_awg_amnezia(chain, &extract_host(&node.addr), port)?;
+        let content = crate::awg::render_exit_server_awg_conf(crate::awg::ExitServerConfParams {
+            server_private_key: s(&node.exit_awg_server_priv).to_string(),
+            listen_port: port,
+            tunnel_address: "10.11.0.1/24".into(),
+            mtu: 1420,
+            balancer_public_key: s(&link.client_pub).to_string(),
+            balancer_allowed_ips: s(&link.address).to_string(),
+            amnezia: Some(&amnezia),
+            masquerade_network: "10.8.0.0/24,10.10.0.0/24".into(),
+            wan_interface: String::new(),
+        });
+        out.push(crate::applier::AwgConfFile {
+            path: format!("{}/awg0.conf", crate::applier::AWG_CONF_DIR),
+            service: "awg-quick@awg0".into(),
+            content,
+        });
+        return Ok(out);
+    }
+    // Балансер или обычный entry: awg0 юзеров
+    if index == 0 {
+        out.push(chain_entry_awg_conf(chain, node, chain_users)?);
+    }
+    // Балансер: клиентские awg-exit-nX.conf к каждому exit (обфускация —
+    // материал цепи, оба конца должны совпасть; DPI режет чистый WG-транзит).
+    for l in node.exit_awg_links.iter() {
+        let Some(t) = chain.node_by_id(&l.target_id) else { continue };
+        let iface = s(&l.interface_name).to_string();
+        if iface.is_empty() {
+            continue;
+        }
+        let port = if t.exit_awg_listen_port > 0 { t.exit_awg_listen_port } else { 52000 };
+        let host = extract_host(&t.addr);
+        let amnezia = chain_awg_amnezia(chain, &host, port)?;
+        let content = crate::awg::render_exit_awg_conf(crate::awg::ExitClientConfParams {
+            interface_name: iface.clone(),
+            client_private_key: s(&l.client_priv).to_string(),
+            client_address: s(&l.address).to_string(),
+            client_listen_port: l.client_port,
+            mtu: 0,
+            exit_public_key: s(&t.exit_awg_server_pub).to_string(),
+            exit_endpoint: format!("{host}:{port}"),
+            amnezia: Some(&amnezia),
+        });
+        out.push(crate::applier::AwgConfFile {
+            path: format!("{}/{iface}.conf", crate::applier::AWG_CONF_DIR),
+            service: format!("awg-quick@{iface}"),
+            content,
+        });
+    }
+    Ok(out)
+}
+
 /// Подготовка деплоя цепи на одну ноду: merged-конфиг (standalone-инбаунды
-/// ноды + проводка цепи), kernel AWG-confs (AWG-entry) и предупреждения.
-/// Чистая функция — используется chain_deploy (UI) и живым тестом.
+/// ноды + проводка цепи), kernel AWG-confs (AWG-entry/балансер/exit) и
+/// предупреждения. Чистая функция — используется chain_deploy (UI) и живым
+/// тестом.
 pub fn prepare_chain_node_deploy(
     chain: &Chain,
     index: usize,
@@ -498,18 +603,15 @@ pub fn prepare_chain_node_deploy(
         Some(chain_users),
         chain.user_entry_port,
     )?;
-    let awg_entry = index == 0 && user_protocol == crate::model::USER_PROTOCOL_AWG;
-    let mut awg_files = Vec::new();
-    if awg_entry {
-        let entry = chain.nodes.0.get(index).ok_or("node index out of range")?;
-        awg_files.push(chain_entry_awg_conf(chain, entry, chain_users)?);
-    }
+    let awg_files = chain_node_awg_confs(chain, index, chain_users)?;
+    // awg0 у ноды один (Go #10): kernel-conf цепи владеет им (entry /
+    // балансер / exit) — standalone AWG-инбаунды пропускаются с
+    // предупреждением
+    let claims_awg0 = awg_files.iter().any(|f| f.path.ends_with("/awg0.conf"));
     let merged = match node_info {
         None => chain_cfg,
         Some(mut ni) => {
-            // awg0 у ноды один (Go #10): AWG chain-entry владеет им —
-            // standalone AWG-инбаунды пропускаются с предупреждением
-            if awg_entry && ni.inbounds.iter().any(|ib| ib.protocol == "awg") {
+            if claims_awg0 && ni.inbounds.iter().any(|ib| ib.protocol == "awg") {
                 ni.inbounds.0.retain(|ib| ib.protocol != "awg");
                 warns.push(
                     "standalone AWG-инбаунды пропущены (awg0 у цепи; верни apply-merged после снятия цепи)"
@@ -581,10 +683,22 @@ pub fn chain_topology(chain: &Chain) -> Vec<(String, &'static str, String, Strin
 /// Идемпотентный материал транзита (Rule 5: существующие ключи не трогаем —
 /// клиенты никогда не переконфигурируются на редеплое). Заполняет missing:
 /// transit_uuid/priv_key/short_id для каждой ноды цепи.
-pub fn ensure_chain_material(chain: &mut Chain) {
+pub fn ensure_chain_material(chain: &mut Chain) -> Result<(), String> {
     let is_awg_transport = chain.transport.as_deref() == Some(crate::model::TRANSPORT_AWG);
     let is_awg_users = chain.user_protocol.as_deref() == Some(crate::model::USER_PROTOCOL_AWG);
     let n = chain.all_nodes().len();
+    // Exit-ноды цепи (UI-контракт v2: exit-таргеты балансера = все exit-ноды)
+    let exit_ids: Vec<String> = chain
+        .all_nodes()
+        .iter()
+        .filter(|x| x.role.as_deref() == Some(crate::model::NODE_ROLE_EXIT))
+        .map(|x| x.id.clone())
+        .collect();
+    if exit_ids.iter().any(|id| chain.all_nodes().first().map(|f| f.id.clone()) == Some(id.clone())) {
+        return Err(format!("цепь \"{}\": entry-нода не может быть exit", chain.name));
+    }
+    let is_exit = |id: &str| exit_ids.iter().any(|x| x == id);
+    let has_exits = !exit_ids.is_empty();
     chain.each_node(|i, n_| {
         if s(&n_.transit_uuid).is_empty() {
             n_.transit_uuid = Some(crate::crypto::uuid4());
@@ -599,14 +713,17 @@ pub fn ensure_chain_material(chain: &mut Chain) {
         // клиентская у ноды с аутбаундом (i<n-1). Ключи StdEncoding — их читают
         // и sing-box endpoint-ы, и kernel confs. Внутренний IP и source-port —
         // детерминированные по индексу (NAT'нутые VPS: фикс. порт переживает
-        // re-handshake).
+        // re-handshake). Exit-ноды и балансер в линейный транспорт не входят —
+        // их трафик идёт через kernel awg-exit-nX.
         if is_awg_transport {
-            if i > 0 && s(&n_.transit_awg_server_priv).is_empty() {
+            let exit_here = is_exit(&n_.id);
+            let balancer_here = i == 0 && has_exits;
+            if i > 0 && !exit_here && s(&n_.transit_awg_server_priv).is_empty() {
                 let (priv_b64, pub_b64) = crate::crypto::wg_keypair_std();
                 n_.transit_awg_server_priv = Some(priv_b64);
                 n_.transit_awg_server_pub = Some(pub_b64);
             }
-            if i + 1 < n && s(&n_.transit_awg_client_priv).is_empty() {
+            if i + 1 < n && !balancer_here && s(&n_.transit_awg_client_priv).is_empty() {
                 let (priv_b64, pub_b64) = crate::crypto::wg_keypair_std();
                 n_.transit_awg_client_priv = Some(priv_b64);
                 n_.transit_awg_client_pub = Some(pub_b64);
@@ -626,7 +743,57 @@ pub fn ensure_chain_material(chain: &mut Chain) {
         if s(&chain.awg_seed).is_empty() {
             chain.awg_seed = Some(crate::crypto::random_hex(8));
         }
+        // Exit-линки (Go ensureAWGExitLinks): ключи exit-сервера на таргетах,
+        // клиентские линки на балансере (entry). Валидация громкая.
+        if has_exits {
+            let entry_id = chain.all_nodes()[0].id.clone();
+            for (idx, tid) in exit_ids.iter().enumerate() {
+                let Some(t) = chain.node_by_id_mut(tid) else {
+                    return Err(format!("цепь \"{}\": exit-таргет \"{tid}\" не найден", chain.name));
+                };
+                if s(&t.exit_awg_server_priv).is_empty() {
+                    let (priv_b64, pub_b64) = crate::crypto::wg_keypair_std();
+                    t.exit_awg_server_priv = Some(priv_b64);
+                    t.exit_awg_server_pub = Some(pub_b64);
+                }
+                if t.exit_awg_listen_port == 0 {
+                    t.exit_awg_listen_port = 52000 + idx as i32;
+                }
+            }
+            let Some(bal) = chain.node_by_id_mut(&entry_id) else {
+                return Err(format!("цепь \"{}\": нет entry-ноды", chain.name));
+            };
+            bal.exit_targets = crate::model::List(exit_ids.clone());
+            for (idx, tid) in exit_ids.iter().enumerate() {
+                let li = match bal.exit_awg_links.iter().position(|l| &l.target_id == tid) {
+                    Some(li) => li,
+                    None => {
+                        bal.exit_awg_links.push(crate::model::AwgExitLink {
+                            target_id: tid.clone(),
+                            ..Default::default()
+                        });
+                        bal.exit_awg_links.len() - 1
+                    }
+                };
+                let l = &mut bal.exit_awg_links[li];
+                if s(&l.interface_name).is_empty() {
+                    l.interface_name = Some(format!("awg-exit-n{}", idx + 1));
+                }
+                if s(&l.client_priv).is_empty() {
+                    let (priv_b64, pub_b64) = crate::crypto::wg_keypair_std();
+                    l.client_priv = Some(priv_b64);
+                    l.client_pub = Some(pub_b64);
+                }
+                if s(&l.address).is_empty() {
+                    l.address = Some(format!("10.10.0.{}/32", idx + 2));
+                }
+                if l.client_port == 0 {
+                    l.client_port = 51900 + idx as i32 + 1;
+                }
+            }
+        }
     }
+    Ok(())
 }
 
 /// Обфускация AWG-цепи из сида (закон п.8): одинаковая для серверного awg0.conf
@@ -1115,6 +1282,103 @@ mod tests {
         );
     }
 
+    // ─── Exit-балансер: материал + kernel confs + топология ──────────────────
+
+    #[test]
+    fn exit_balancer_material() {
+        let mut c = awg_chain();
+        c.nodes[1].role = Some(crate::model::NODE_ROLE_EXIT.into());
+        ensure_chain_material(&mut c).unwrap();
+        let bal = &c.nodes[0];
+        assert_eq!(bal.exit_targets.0[0], "b", "таргеты выведены из ролей");
+        assert_eq!(s(&bal.exit_awg_links[0].interface_name), "awg-exit-n1");
+        assert_eq!(s(&bal.exit_awg_links[0].address), "10.10.0.2/32");
+        assert_eq!(bal.exit_awg_links[0].client_port, 51901);
+        let ex = &c.nodes[1];
+        assert!(s(&ex.exit_awg_server_priv).ends_with('='), "StdEncoding");
+        assert_eq!(ex.exit_awg_listen_port, 52000);
+        assert!(s(&ex.transit_awg_server_priv).is_empty(), "exit вне линейного AWG-транспорта");
+        // Rule 5: повторный ensure ничего не меняет
+        let link_priv = s(&c.nodes[0].exit_awg_links[0].client_priv).to_string();
+        ensure_chain_material(&mut c).unwrap();
+        assert_eq!(s(&c.nodes[0].exit_awg_links[0].client_priv), link_priv);
+        // entry не может быть exit (громкий отказ)
+        let mut c2 = awg_chain();
+        c2.nodes[0].role = Some(crate::model::NODE_ROLE_EXIT.into());
+        assert!(ensure_chain_material(&mut c2).is_err());
+    }
+
+    #[test]
+    fn exit_balancer_kernel_confs() {
+        let mut c = awg_chain();
+        c.nodes[1].role = Some(crate::model::NODE_ROLE_EXIT.into());
+        ensure_chain_material(&mut c).unwrap();
+        let u = awg_user("u1", "alice", "PUB1_AAAA=", "10.8.0.2/32");
+        let users = vec![&u];
+        // балансер: awg0 юзеров + клиентский awg-exit-n1
+        let f = chain_node_awg_confs(&c, 0, &users).unwrap();
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].path, "/etc/amnezia/amneziawg/awg0.conf");
+        assert!(f[0].content.contains("PublicKey = PUB1_AAAA="));
+        assert_eq!(f[1].path, "/etc/amnezia/amneziawg/awg-exit-n1.conf");
+        assert!(f[1].content.contains("Endpoint = 2.2.2.2:52000"));
+        assert!(f[1].content.contains("Table = off"), "exit-клиент без таблицы (lockout)");
+        // exit-нода: серверная сторона линка
+        let fe = chain_node_awg_confs(&c, 1, &users).unwrap();
+        assert_eq!(fe.len(), 1);
+        assert!(fe[0].content.contains("Address = 10.11.0.1/24"));
+        assert!(fe[0].content.contains("ListenPort = 52000"));
+        assert!(fe[0].content.contains(&format!(
+            "PublicKey = {}",
+            s(&c.nodes[0].exit_awg_links[0].client_pub)
+        )));
+        assert!(fe[0].content.contains("AllowedIPs = 10.10.0.2/32"));
+        // MASQUERADE обеих подсетей (юзерская + линк балансера)
+        assert!(fe[0].content.contains("-s 10.8.0.0/24"));
+        assert!(fe[0].content.contains("-s 10.10.0.0/24"));
+        // responder: без CPS I1
+        assert!(!fe[0].content.contains("I1 = "));
+    }
+
+    #[tokio::test]
+    async fn exit_balancer_topology() {
+        let mut c = awg_chain();
+        c.nodes[1].role = Some(crate::model::NODE_ROLE_EXIT.into());
+        ensure_chain_material(&mut c).unwrap();
+        let mut a = node("a", "1.1.1.1:22");
+        let mut b = node("b", "2.2.2.2:22");
+        b.role = Some(crate::model::NODE_ROLE_EXIT.into());
+        a.exit_targets = c.nodes[0].exit_targets.clone();
+        a.exit_awg_links = c.nodes[0].exit_awg_links.clone();
+        let nodes = vec![a, b];
+        // балансер: TUN включает awg0 + awg-exit-n1, без линейного аутбаунда
+        let cfg = render_chain_node("c1", &nodes, 0, "awg", "awg", None, 0).unwrap();
+        let j = serde_json::to_value(&cfg).unwrap();
+        let tun = &j["inbounds"][0];
+        assert_eq!(tun["type"], "tun");
+        let inc = tun["include_interface"].as_array().unwrap();
+        assert!(inc.contains(&json!("awg0")));
+        assert!(inc.contains(&json!("awg-exit-n1")), "ответы exit-линка в TUN (live-verified)");
+        // единственный exit: tun-in → direct-awg-exit-n1 (bind_interface)
+        let rule = j["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["inbound"] == json!(["tun-in"]))
+            .unwrap();
+        assert_eq!(rule["outbound"], "direct-awg-exit-n1");
+        let obs = j["outbounds"].as_array().unwrap();
+        let d = obs.iter().find(|o| o["tag"] == "direct-awg-exit-n1").unwrap();
+        assert_eq!(d["bind_interface"], "awg-exit-n1");
+        assert!(!obs.iter().any(|o| o["server"] == "2.2.2.2"), "линейного аутбаунда к exit нет");
+        // exit-нода: без transport-in и без endpoint-ов
+        let exit_cfg = render_chain_node("c1", &nodes, 1, "awg", "awg", None, 0).unwrap();
+        let x = serde_json::to_value(&exit_cfg).unwrap();
+        assert_eq!(x["inbounds"].as_array().unwrap().len(), 0);
+        assert!(x["endpoints"].as_array().map(|a| a.is_empty()).unwrap_or(true), "endpoints пусты/отсутствуют");
+        assert_eq!(x["route"]["final"], "direct-out");
+    }
+
     #[tokio::test]
     async fn awg_chain_entry_renders_tun_overlay() {
         let nodes = vec![node("a", "1.1.1.1:22"), node("b", "2.2.2.2:22")];
@@ -1370,6 +1634,18 @@ mod live {
         println!("── клиентский .conf цепи ──\n{cconf}");
 
         // 7. restore: apply-merged эквивалент (standalone AWG-материал из стора)
+        restore_standalone(&mut client, &node).await;
+        client.close().await;
+    }
+
+    /// Restore standalone-материала ноды (apply-merged эквивалент): merged
+    /// конфиг из стора + awg0.conf из AWG-инбаунда стора.
+    async fn restore_standalone(client: &mut SshClient, node: &crate::model::NodeInfo) {
+        let (sf, _) = crate::store::read_store_typed(std::path::Path::new(
+            &std::env::var("ANGRY_LIVE_STORE").expect("ANGRY_LIVE_STORE"),
+        ))
+        .unwrap();
+        let users_all = sf.users.0.clone();
         let mut ib = node
             .inbounds
             .iter()
@@ -1396,7 +1672,7 @@ mod live {
             content: standalone,
         }];
         let base = crate::singbox::generate_merged_node(
-            &node,
+            node,
             &users_all,
             &[],
             &crate::singbox::RoutingPlan::default(),
@@ -1404,10 +1680,86 @@ mod live {
         )
         .unwrap();
         let rc = serde_json::to_string_pretty(&base).unwrap();
-        let rmsg = crate::applier::push_config_with_awg(&mut client, &rc, &restore, false)
+        let msg = crate::applier::push_config_with_awg(client, &rc, &restore, false)
             .await
             .unwrap();
-        println!("restore: {rmsg}");
+        println!("restore: {msg}");
+    }
+
+    /// Exit-серверный conf живьём: kernel принимает awg0.conf exit-ноды
+    /// (10.11.0.1/24, единственный peer-балансер, MASQUERADE обеих подсетей),
+    /// после — restore standalone-материала.
+    #[tokio::test]
+    #[ignore]
+    async fn live_awg_exit_server_conf() {
+        if std::env::var("ANGRY_LIVE_ADDR").is_err() {
+            eprintln!("SKIP: ANGRY_LIVE_ADDR не задан");
+            return;
+        }
+        let (mut client, sf) = connect_live().await;
+        let node = sf
+            .node_infos
+            .iter()
+            .find(|n| n.host.addr.split(':').next() == Some(std::env::var("ANGRY_LIVE_ADDR").unwrap().as_str()))
+            .expect("live-нода в сторе")
+            .clone();
+
+        // 1. цепь [entry(фиктивная, не деплоится), exit=n1] — материал ensured
+        let mut chain = Chain {
+            name: "awg-exit-live".into(),
+            nodes: crate::model::List(vec![
+                ChainNode {
+                    id: "entry-fix".into(),
+                    addr: "203.0.113.1:22".into(),
+                    ..Default::default()
+                },
+                ChainNode {
+                    id: node.host.id.clone(),
+                    addr: node.host.addr.clone(),
+                    role: Some(crate::model::NODE_ROLE_EXIT.into()),
+                    ..Default::default()
+                },
+            ]),
+            transport: Some(crate::model::TRANSPORT_AWG.into()),
+            user_protocol: Some(crate::model::USER_PROTOCOL_AWG.into()),
+            ..Default::default()
+        };
+        ensure_chain_material(&mut chain).unwrap();
+        let confs = chain_node_awg_confs(&chain, 1, &[]).unwrap();
+        assert_eq!(confs.len(), 1, "exit-нода → один awg0.conf");
+        assert!(confs[0].content.contains("Address = 10.11.0.1/24"));
+        assert!(confs[0].content.contains("-s 10.10.0.0/24"));
+
+        // 2. push kernel conf (sing-box конфиг — текущий, без изменений)
+        let cur = client.download_file("/etc/sing-box/config.json").await.unwrap();
+        let cur = String::from_utf8(cur).unwrap();
+        let msg = crate::applier::push_config_with_awg(&mut client, &cur, &confs, false)
+            .await
+            .unwrap();
+        println!("push exit-conf: {msg}");
+
+        // 3. верификация: awg0 = 10.11.0.1/24, peer есть, MASQUERADE живой
+        let d = std::time::Duration::from_secs(30);
+        let (st, _, _) = client.probe("systemctl is-active awg-quick@awg0", d).await.unwrap();
+        assert_eq!(st.trim(), "active");
+        let (ip, _, _) = client
+            .probe("ip -4 -o addr show awg0 2>/dev/null | grep -c 10.11.0.1", d)
+            .await
+            .unwrap();
+        assert!(ip.trim().parse::<i32>().unwrap() >= 1, "awg0 несёт 10.11.0.1/24");
+        let (masq, _, _) = client
+            .probe("iptables -t nat -S POSTROUTING 2>/dev/null | grep -c '10.10.0.0/24'", d)
+            .await
+            .unwrap();
+        assert!(masq.trim().parse::<i32>().unwrap() >= 1, "MASQUERADE линка балансера живой");
+        let (masq2, _, _) = client
+            .probe("iptables -t nat -S POSTROUTING 2>/dev/null | grep -c '10.8.0.0/24'", d)
+            .await
+            .unwrap();
+        assert!(masq2.trim().parse::<i32>().unwrap() >= 1, "MASQUERADE юзерской подсети живой");
+
+        // 4. restore standalone-материала
+        restore_standalone(&mut client, &node).await;
         client.close().await;
     }
 }

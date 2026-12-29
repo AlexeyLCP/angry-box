@@ -761,7 +761,90 @@ pub fn ensure_inbound_awg_material(ib: &mut crate::model::NodeInbound) -> Result
     Ok(())
 }
 
-/// Конфигурация AmneziaOptions инбаунда из персистентного материала.
+// ─── Exit-сервер (Role=exit): серверный конец exit-линка ─────────────────────
+
+/// Параметры kernel awg0.conf exit-ноды (Go: ExitServerConfParams).
+#[derive(Debug, Clone, Default)]
+pub struct ExitServerConfParams<'a> {
+    pub server_private_key: String,
+    pub listen_port: i32,
+    /// Пусто → 10.11.0.1/24.
+    pub tunnel_address: String,
+    /// 0 → 1420.
+    pub mtu: i32,
+    /// Публичный ключ балансера — единственный [Peer].
+    pub balancer_public_key: String,
+    /// AllowedIPs пира — внутренний IP балансера. Пусто → 10.10.0.2/32.
+    pub balancer_allowed_ips: String,
+    pub amnezia: Option<&'a AmneziaOptions>,
+    /// Подсети для MASQUERADE ("10.8.0.0/24,10.10.0.0/24": юзерская + линк
+    /// балансера). Пусто = без NAT. Без этого egress молча умирает (ответы
+    /// на приватный источник не маршрутизируются — live-verified 2026-07-04).
+    pub masquerade_network: String,
+    /// WAN-интерфейс; пусто → автодетект на ноде (`ip route show default`).
+    pub wan_interface: String,
+}
+
+/// RenderExitServerAWGConf: awg0.conf exit-ноды — один [Peer] (балансер),
+/// amnezia без CPS (responder), MASQUERADE + FORWARD для egress в интернет.
+pub fn render_exit_server_awg_conf(p: ExitServerConfParams) -> String {
+    let tunnel_address = if p.tunnel_address.is_empty() { "10.11.0.1/24" } else { &p.tunnel_address };
+    let mtu = if p.mtu == 0 { 1420 } else { p.mtu };
+    let allowed = if p.balancer_allowed_ips.is_empty() { "10.10.0.2/32" } else { &p.balancer_allowed_ips };
+    let wan = if p.wan_interface.is_empty() {
+        "$(ip -o route show default 0.0.0.0/0 2>/dev/null | awk '{print $5}' | head -1)"
+    } else {
+        p.wan_interface.as_str()
+    };
+
+    let mut b = String::from("[Interface]\n");
+    b.push_str(&format!("Address = {tunnel_address}\n"));
+    if p.listen_port > 0 {
+        b.push_str(&format!("ListenPort = {}\n", p.listen_port));
+    }
+    b.push_str(&format!("PrivateKey = {}\n", p.server_private_key));
+    b.push_str(&format!("MTU = {mtu}\n"));
+    if let Some(a) = &p.amnezia {
+        // Responder exit-линка — CPS I1-I5 не пишутся (ядро их не читает).
+        write_amnezia_conf_lines(&mut b, a, false, AWG_VERSION_2);
+    }
+    if !p.masquerade_network.is_empty() {
+        let mut masq_up = String::new();
+        let mut masq_down = String::new();
+        for n in p.masquerade_network.split([',', ' ', '\t']) {
+            let n = n.trim();
+            if n.is_empty() {
+                continue;
+            }
+            masq_up.push_str(&format!(
+                "iptables -t nat -C POSTROUTING -s {n} -o $WAN -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {n} -o $WAN -j MASQUERADE; "
+            ));
+            masq_down.push_str(&format!(
+                "iptables -t nat -D POSTROUTING -s {n} -o $WAN -j MASQUERADE 2>/dev/null || true; "
+            ));
+        }
+        b.push_str(&format!(
+            "PostUp = echo 1 > /proc/sys/net/ipv4/ip_forward; \
+sysctl -w net.ipv4.conf.awg0.rp_filter=0 2>/dev/null; \
+WAN={wan}; {masq_up}\
+iptables -C FORWARD -i awg0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i awg0 -j ACCEPT; \
+iptables -C FORWARD -o awg0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -o awg0 -j ACCEPT\n"
+        ));
+        b.push_str(&format!(
+            "PostDown = WAN={wan}; {masq_down}\
+iptables -D FORWARD -i awg0 -j ACCEPT 2>/dev/null || true; \
+iptables -D FORWARD -o awg0 -j ACCEPT 2>/dev/null || true\n"
+        ));
+    }
+    if !p.balancer_public_key.is_empty() {
+        b.push_str("\n[Peer]\n");
+        b.push_str(&format!("PublicKey = {}\n", p.balancer_public_key));
+        b.push_str(&format!("AllowedIPs = {allowed}\n"));
+    }
+    b
+}
+
+// ─── Сборка конфига AmneziaOptions инбаунда из персистентного материала ──────
 pub fn inbound_amnezia_ref(
     ib: &crate::model::NodeInbound,
     node_ip: &str,

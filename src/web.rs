@@ -64,6 +64,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/chains/{name}", get(chain_detail))
         .route("/ui/chains/{name}/users", post(chain_users_set))
         .route("/ui/chains/{name}/deploy", post(chain_deploy))
+        .route("/ui/chains/{name}/role", post(chain_set_role))
         .route("/ui/chains/{name}/delete", post(chain_delete))
         .route("/ui/settings", get(settings_page).post(settings_save))
         // ПУБЛИЧНЫЙ эндпоинт (вне auth): клиентские приложения Basic-Auth
@@ -1469,7 +1470,15 @@ async fn chains_create(
                 user_entry_port: user_port,
                 ..Default::default()
             };
-            crate::chains::ensure_chain_material(&mut chain);
+            if let Err(e) = crate::chains::ensure_chain_material(&mut chain) {
+                return Html(layout(
+                    lang,
+                    &t(lang, "chains.title"),
+                    "chains",
+                    &format!("<div class=\"alert alert-error\">{e}</div>{}", chains_list_html(&sf, lang)),
+                ))
+                .into_response();
+            }
             sf.chains.0.push(chain);
             match save_store(&st, &sf) {
                 Ok(()) => format!(
@@ -1514,6 +1523,38 @@ async fn chain_detail(
                         t(lang, "users.protocols"),
                     )
                 };
+                // Роли нод (exit-балансер): тоггл exit; entry — нода 0.
+                // exit-таргеты балансера выводятся при деплое из ролей.
+                let mut role_rows = String::new();
+                for (i, n) in c.all_nodes().iter().enumerate() {
+                    let is_exit = n.role.as_deref() == Some(crate::model::NODE_ROLE_EXIT);
+                    let role_lbl = if i == 0 {
+                        "entry"
+                    } else if is_exit {
+                        "exit"
+                    } else {
+                        "transit"
+                    };
+                    let toggle = if i == 0 {
+                        String::new()
+                    } else {
+                        let (next_role, label, cls) = if is_exit {
+                            ("", t(lang, "chains.unset_exit"), "btn-xs")
+                        } else {
+                            ("exit", t(lang, "chains.make_exit"), "btn-xs btn-primary")
+                        };
+                        format!(
+                            "<form method=\"post\" action=\"/ui/chains/{name}/role\" class=\"inline\">\
+<input type=\"hidden\" name=\"node\" value=\"{}\"><input type=\"hidden\" name=\"role\" value=\"{next_role}\">\
+<button class=\"btn {cls}\">{label}</button></form>",
+                            n.id
+                        )
+                    };
+                    role_rows.push_str(&format!(
+                        "<tr><td>{}</td><td><span class=\"badge badge-sm\">{role_lbl}</span></td><td>{toggle}</td></tr>",
+                        n.id
+                    ));
+                }
                 // юзеры цепи (чекбоксы)
                 let mut user_rows = String::new();
                 for u in sf.users.iter() {
@@ -1533,6 +1574,8 @@ async fn chain_detail(
 <p class=\"mb-4 opacity-70\">{} · {} {} · {} {}</p>\
 <h2 class=\"text-lg mt-4 mb-2\">{}</h2>{topo_table}\
 <h2 class=\"text-lg mt-4 mb-2\">{}</h2>\
+<table class=\"table table-sm\"><thead><tr><th>{}</th><th>{}</th><th></th></tr></thead><tbody>{role_rows}</tbody></table>\
+<h2 class=\"text-lg mt-4 mb-2\">{}</h2>\
 <form method=\"post\" action=\"/ui/chains/{name}/users\">{user_rows}\
 <button class=\"btn btn-sm mt-2\">{}</button></form>\
 <div class=\"flex gap-2 mt-6\">\
@@ -1547,6 +1590,9 @@ async fn chain_detail(
                     t(lang, "chains.user_protocol"),
                     c.user_protocol.as_deref().unwrap_or(crate::model::USER_PROTOCOL_VLESS_REALITY),
                     t(lang, "chains.topology"),
+                    t(lang, "chains.roles"),
+                    t(lang, "chains.nodes"),
+                    t(lang, "chains.kind"),
                     t(lang, "chains.users"),
                     t(lang, "common.save"),
                     t(lang, "chains.deploy"),
@@ -1573,6 +1619,44 @@ async fn chain_users_set(
         .collect();
     let mut sf = load_store(&st);
     crate::chains::assign_chain_users(&mut sf, &name, &selected);
+    let _ = save_store(&st, &sf);
+    Redirect::to(&format!("/ui/chains/{name}")).into_response()
+}
+
+/// Роль ноды цепи (exit-балансер): POST node=<id> role=<exit|"">. entry
+/// (нода 0) exit-ом быть не может — игнор. exit-таргеты балансера выводятся
+/// из ролей при деплое (ensure_chain_material).
+async fn chain_set_role(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(name): AxPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let get = |k: &str| {
+        form_urlencoded::parse(&body)
+            .find(|(kk, _)| kk == k)
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+    };
+    let node_id = get("node");
+    let role = get("role");
+    let mut sf = load_store(&st);
+    if let Some(c) = sf.chains.iter_mut().find(|c| c.name == name) {
+        if let Some(idx) = c.all_nodes().iter().position(|n| n.id == node_id) {
+            if idx > 0 {
+                if let Some(n) = c.node_by_id_mut(&node_id) {
+                    n.role = if role == "exit" {
+                        Some(crate::model::NODE_ROLE_EXIT.into())
+                    } else {
+                        None
+                    };
+                }
+            }
+        }
+    }
     let _ = save_store(&st, &sf);
     Redirect::to(&format!("/ui/chains/{name}")).into_response()
 }
@@ -1631,7 +1715,8 @@ async fn chain_deploy(
                     crate::usersvc::ensure_user_awg_address(u, &taken, "");
                 }
             }
-            crate::chains::ensure_chain_material(&mut g.chains[idx]);
+            crate::chains::ensure_chain_material(&mut g.chains[idx])
+                .map_err(|e| format!("chain {name}: {e}"))?;
             let chain = g.chains[idx].clone();
             let users = crate::chains::chain_users(&g, &name)
                 .into_iter()
