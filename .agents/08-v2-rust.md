@@ -169,7 +169,10 @@ Naive+Mieru.
     из стора — ядро apply_merged_core общее с UI), /user (карточка+подписка),
     /extend, /disable|/enable (аудит). fmt_go фикс: % в данных не съедал
     плейсхолдеры (live-баг №10). LIVE: /server//restart//apply на n1.
-    Осталось: HTMX-фрагменты,
+    КОСМЕТИКА ГОТОВА (668e20e): hx-boost на body (SPA-навигация без reload,
+    HTMX уже в head), кнопка «Инспектировать» на ноде → adopted-карточки
+    (found-объекты + adopted-кандидат + панель + знания в стор).
+    ДОРОЖНАЯ КАРТА v2 ЗАКРЫТА — все срезы сделаны. Дальше — входы оператора:
     SELF-INSTALL (п.4) ГОТОВ: ssh install-self (headless-инстанс: systemd
     unit angry-box.service, store /var/lib/angry-box, тарболл релиза со
     стабильными именами angry-box-v2-linux-<arch>.tar.gz + sha256
