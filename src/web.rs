@@ -53,6 +53,8 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/nodes/{id}/install-caddy", post(node_install_caddy))
         .route("/ui/nodes/{id}/subs-push", post(node_subs_push))
         .route("/ui/nodes/{id}/apply-merged", post(node_apply_merged))
+        .route("/ui/nodes/{id}/inbound-add", post(node_inbound_add))
+        .route("/ui/nodes/{id}/inbound-delete", post(node_inbound_delete))
         .route("/ui/nodes/{id}", get(node_detail).post(node_replace))
         .route("/ui/nodes/{id}/relay", axum::routing::post(node_relay))
         .route("/ui/users", get(users_page).post(user_add))
@@ -485,9 +487,21 @@ fn node_tab_protocols(n: &crate::model::NodeInfo, lang: Lang) -> String {
         ),
     };
     let mut ib_rows = String::new();
+    let id = n.host.id.clone();
     for ib in n.inbounds.iter() {
+        let is_standalone = crate::model::s(&ib.source) == "standalone";
+        let del = if is_standalone {
+            format!(
+                "<form method=\"post\" action=\"/ui/nodes/{id}/inbound-delete\" class=\"m-0\">\
+<input type=\"hidden\" name=\"tag\" value=\"{}\">\
+<button class=\"btn btn-xs btn-error\">✕</button></form>",
+                s(&ib.tag),
+            )
+        } else {
+            String::new()
+        };
         ib_rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{del}</td></tr>",
             ib.protocol,
             ib.port,
             ib.tag.as_deref().unwrap_or("—"),
@@ -497,7 +511,7 @@ fn node_tab_protocols(n: &crate::model::NodeInfo, lang: Lang) -> String {
         "—".to_string()
     } else {
         format!(
-            "<table class=\"table table-sm\"><thead><tr><th>{}</th><th>{}</th><th>tag</th></tr></thead><tbody>{ib_rows}</tbody></table>",
+            "<table class=\"table table-sm\"><thead><tr><th>{}</th><th>{}</th><th>tag</th><th></th></tr></thead><tbody>{ib_rows}</tbody></table>",
             t(lang, "users.protocols"),
             t(lang, "nodes.addr"),
         )
@@ -505,26 +519,49 @@ fn node_tab_protocols(n: &crate::model::NodeInfo, lang: Lang) -> String {
     format!(
         "<div class=\"card bg-base-200 p-4 mb-4\">\
 <h2 class=\"text-lg mb-2\">{}</h2><div class=\"flex items-center gap-3\">{sb_badge}\
-<form method=\"post\" action=\"/ui/nodes/{}/install-singbox\" class=\"m-0\">\
+<form method=\"post\" action=\"/ui/nodes/{id}/install-singbox\" class=\"m-0\">\
 <button class=\"btn btn-sm\">{}</button></form>\
-<form method=\"post\" action=\"/ui/nodes/{}/apply-merged\" class=\"m-0\">\
+<form method=\"post\" action=\"/ui/nodes/{id}/apply-merged\" class=\"m-0\">\
 <button class=\"btn btn-sm\">{}</button></form></div></div>\
 <h2 class=\"text-lg mb-2\">{}</h2>{ib_table}\
 <div class=\"card bg-base-200 p-4 mt-4\">\
 <h2 class=\"text-lg mb-2\">{}</h2>\
+<form method=\"post\" action=\"/ui/nodes/{id}/inbound-add\" class=\"flex flex-col gap-2\">\
+<div class=\"grid grid-cols-3 gap-2\">\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<select name=\"protocol\" class=\"select select-bordered w-full\">\
+<option value=\"vless-reality\">vless-reality</option>\
+<option value=\"naive\">naive</option>\
+<option value=\"mieru\">mieru</option>\
+<option value=\"trusttunnel\">trusttunnel</option>\
+</select></div>\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<input name=\"port\" class=\"input input-bordered w-full\" required></div>\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<input name=\"sni\" class=\"input input-bordered w-full\" placeholder=\"{}\"></div>\
+</div>\
+<p class=\"text-sm opacity-70\">{}</p>\
+<button class=\"btn btn-sm\">{}</button>\
+</form></div>\
+<div class=\"card bg-base-200 p-4 mt-4\">\
+<h2 class=\"text-lg mb-2\">{}</h2>\
 <p class=\"text-sm opacity-70 mb-2\">{}</p>\
-<form method=\"post\" action=\"/ui/nodes/{}/replace\">\
+<form method=\"post\" action=\"/ui/nodes/{id}/replace\">\
 <button class=\"btn btn-warning\">{} sing-box</button>\
 </form></div>",
         t(lang, "node.singbox_title"),
-        n.host.id,
         t(lang, "node.singbox_install"),
-        n.host.id,
         t(lang, "node.apply_merged"),
         t(lang, "node.inbounds_title"),
+        t(lang, "node.ib_add"),
+        t(lang, "users.protocols"),
+        t(lang, "chains.transport_port"),
+        t(lang, "node.sni"),
+        crate::singbox::DEFAULT_SNI,
+        t(lang, "node.ib_note"),
+        t(lang, "node.ib_add"),
         t(lang, "nodes.replace_title"),
         t(lang, "nodes.replace_hint"),
-        n.host.id,
         t(lang, "nodes.replace_btn"),
     )
 }
@@ -683,6 +720,130 @@ fn node_tab_users(sf: &StoreFile, n: &crate::model::NodeInfo, lang: Lang) -> Str
         t(lang, "node.users_title"),
         t(lang, "node.users_hint"),
     )
+}
+
+// ─── Инбаунды ноды из UI (standalone) ────────────────────────────────────────
+
+/// Материал нового standalone-инбаунда: свежие креды ноды (Rule 5 —
+/// генерируются ОДИН раз при создании). mtproxy не включён: он node-level
+/// (рендер из списка стора, не из инбаунда) — отдельный срез.
+pub fn build_standalone_inbound(
+    protocol: &str,
+    port: i32,
+    sni: &str,
+) -> Result<crate::model::NodeInbound, String> {
+    if !(1..=65535).contains(&port) {
+        return Err(format!("порт {port} вне 1..65535"));
+    }
+    let mut ib = crate::model::NodeInbound {
+        protocol: protocol.to_string(),
+        port,
+        source: Some("standalone".into()),
+        tag: Some(format!("ib-{protocol}-{port}")),
+        ..Default::default()
+    };
+    match protocol {
+        "vless-reality" => {
+            ib.uuid = Some(crate::crypto::uuid4());
+            let (priv_b64, _) = crate::crypto::wg_keypair();
+            ib.server_pub_key = Some(crate::crypto::reality_public(&priv_b64)?);
+            ib.server_priv_key = Some(priv_b64);
+            ib.short_id = Some(crate::crypto::random_hex(4));
+            ib.server_name = Some(
+                if sni.trim().is_empty() {
+                    crate::singbox::DEFAULT_SNI.to_string()
+                } else {
+                    sni.trim().to_string()
+                },
+            );
+        }
+        "naive" | "mieru" | "trusttunnel" => {
+            // креды юзеров (ensure_user_creds); TLS naive/trusttunnel —
+            // самоподписанный на рендере (tls_with_cert)
+            if !sni.trim().is_empty() {
+                ib.server_name = Some(sni.trim().to_string());
+            }
+        }
+        other => {
+            return Err(format!(
+                "протокол \"{other}\" не поддерживается формой: vless-reality/naive/mieru/trusttunnel (mtproxy — node-level, отдельный срез; awg — kernel, отдельный срез)"
+            ));
+        }
+    }
+    Ok(ib)
+}
+
+async fn node_inbound_add(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(id): AxPath<String>,
+    Form(f): Form<InboundForm>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let mut sf = load_store(&st);
+    let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    let body = match build_standalone_inbound(&f.protocol, f.port, &f.sni) {
+        Err(e) => format!("<div class=\"alert alert-error\">{e}</div>"),
+        Ok(ib) => {
+            let n = sf.node_infos.iter_mut().find(|n| n.host.id == id);
+            match n {
+                None => format!("<div class=\"alert alert-error\">node {id}: not found</div>"),
+                Some(n) => {
+                    let tag = s(&ib.tag).to_string();
+                    let port = ib.port;
+                    n.inbounds.0.push(ib);
+                    match save_store(&st, &sf) {
+                        Ok(()) => format!(
+                            "<div class=\"alert alert-success\">{}: {tag} :{port}</div>",
+                            t(lang, "node.ib_added"),
+                        ),
+                        Err(e) => format!("<div class=\"alert alert-error\">{e}</div>"),
+                    }
+                }
+            }
+        }
+    };
+    Redirect::to(&format!("/ui/nodes/{id}?tab=protocols")).into_response()
+}
+
+async fn node_inbound_delete(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(id): AxPath<String>,
+    Form(f): Form<InboundTagForm>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let mut sf = load_store(&st);
+    let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    let n = sf.node_infos.iter_mut().find(|n| n.host.id == id);
+    let result = match n {
+        None => Err(format!("node {id}: not found")),
+        Some(n) => {
+            let ib = n.inbounds.iter().find(|ib| s(&ib.tag) == f.tag).cloned();
+            match ib {
+                None => Err(format!("инбаунд {} не найден", f.tag)),
+                Some(ib) if s(&ib.source) != "standalone" => Err(format!(
+                    "инбаунд {} принадлежит цепи/профилю ({}) — удаляй через цепь",
+                    f.tag,
+                    s(&ib.source)
+                )),
+                Some(ib) => {
+                    n.inbounds.0.retain(|x| s(&x.tag) != f.tag);
+                    let _ = ib;
+                    save_store(&st, &sf).map(|_| format!("инбаунд {} удалён из стора", f.tag))
+                }
+            }
+        }
+    };
+    let body = match result {
+        Ok(msg) => format!("<div class=\"alert alert-success\">{msg}</div>"),
+        Err(e) => format!("<div class=\"alert alert-error\">{e}</div>"),
+    };
+    Redirect::to(&format!("/ui/nodes/{id}?tab=protocols")).into_response()
 }
 
 /// Кнопка «Установить/обновить sing-box»: бинарь+юнит+рестарт, живой конфиг
@@ -873,6 +1034,18 @@ async fn node_install_caddy(
 #[derive(Deserialize)]
 pub struct CaddyForm {
     pub domain: String,
+}
+
+#[derive(Deserialize)]
+pub struct InboundForm {
+    pub protocol: String,
+    pub port: i32,
+    pub sni: String,
+}
+
+#[derive(Deserialize)]
+pub struct InboundTagForm {
+    pub tag: String,
 }
 
 /// Кнопка «Запушить подписки»: push_node_subscriptions на эту ноду.
@@ -1985,5 +2158,31 @@ mod tests {
         assert!(html.contains("name=\"language\""));
         assert!(html.contains("name=\"bot_admin\""));
         assert!(html.contains("value=\"1\""), "админы подставлены");
+    }
+
+    #[test]
+    fn inbound_material_generation() {
+        let ib = build_standalone_inbound("vless-reality", 8443, "").unwrap();
+        assert_eq!(ib.protocol, "vless-reality");
+        assert_eq!(ib.port, 8443);
+        assert_eq!(s(&ib.source), "standalone");
+        assert!(!s(&ib.uuid).is_empty(), "shared uuid");
+        assert!(!s(&ib.server_priv_key).is_empty(), "reality priv");
+        assert_eq!(
+            s(&ib.server_pub_key),
+            crate::crypto::reality_public(&s(&ib.server_priv_key)).unwrap(),
+            "pub выводится из priv"
+        );
+        assert_eq!(s(&ib.short_id).len(), 8, "short_id 8 hex");
+        assert_eq!(s(&ib.server_name), crate::singbox::DEFAULT_SNI, "пустой SNI = дефолт");
+        // mieru: без reality-материала
+        let ib = build_standalone_inbound("mieru", 20101, "").unwrap();
+        assert!(s(&ib.server_priv_key).is_empty());
+        assert!(s(&ib.uuid).is_empty());
+        // валидация
+        assert!(build_standalone_inbound("vless-reality", 0, "").is_err());
+        assert!(build_standalone_inbound("vless-reality", 70000, "").is_err());
+        assert!(build_standalone_inbound("mtproxy", 443, "").unwrap_err().contains("node-level"));
+        assert!(build_standalone_inbound("tuic", 443, "").unwrap_err().contains("не поддерживается"));
     }
 }
