@@ -115,17 +115,19 @@ Naive+Mieru.
    restart → probe is-active×3 + journalctl → rollback → cleanup.
    CLI: `ssh apply --config F`. shortcut: ensureCert/pushRuleSetAssets — не
    нужны (cert в конфиге rcgen'ом; rule_set — срез 3); withHostLock — с UI.
-8. [~] Web UI — СРЕЗ 1 + SETTINGS + CHAINS ГОТОВЫ (`src/web.rs`, `src/i18n.rs`,
-   `src/usersvc.rs`, `src/chains.rs`): auth (bcrypt $2y$, first-run
-   PANEL_PASSWORD), сессии, дашборд, ноды+карточка (+реле-тумблер), клиенты
-   (add-форма, клиентские URI), подписки (/ui/subs + публичный /sub/{token}),
-   settings (язык hot, SNI, бот; токен — перезапуск serve), СТРАНИЦА CHAINS
-   (п.7): список + create (валидация заморозок громко, материал транзита
-   идемпотентен — Rule 5), детальная с ТОПОЛОГИЕЙ (плоский список
-   inbound/outbound), присвоение юзеров (chain_names), DEPLOY по нодам
-   (render_chain_node → push_config, стоп на первом фейле, отчёт), delete.
-   Живой прогон на n1: create→detail→users→deploy (entry на 18443, sing-box
-   active)→delete. Осталось: HTMX-фрагменты карточек, adopted-карточки.
+8. [~] Web UI — ИНТЕРФЕЙС СОБРАН (`src/web.rs`, `src/i18n.rs`, `src/chains.rs`,
+   `src/usersvc.rs`): дашборд с KPI-карточками-ссылками (ноды/цепи/клиенты/
+   подписки/настройки/реле/бот), ПАУТИНА /ui/web (SVG-граф: панель в центре,
+   ноды кликабельны, цепи линиями с подписями, жёлтая точка = реле),
+   НОДА С ВКЛАДКАМИ: Протоколы (sing-box install/upgrade через UI — конфиг
+   не затирается [stage_config=false]; «Применить merged-конфиг из стора»
+   = ApplyMergedNode; инбаунды; замена панели) | Утилиты (caddy install
+   с доменом → страница подписок + реле, пуш подписок, бейджи знаний) |
+   Клиенты (доступ через ноду: креды vs инбаунды или цепи через ноду),
+   chains (создание/топология/юзеры/деплой/delete), settings (hot-reload),
+   users, subs. Всё перелинковано. Живой чек: 10 страниц 200, кнопки
+   install-singbox/apply-merged отработали на n1 (mieres на 20101).
+   Осталось: HTMX-фрагменты, adopted-карточки, создание инбаундов из UI.
 9. [x] Подписки per-user → `src/subs.rs` (порт subscription.go + sub_clash.go +
    sub_singbox.go): collect_user_links (единый источник ссылок), форматы
    raw/b64/clash (AWG wireguard+amnezia-wg-option, vless-reality)/singbox

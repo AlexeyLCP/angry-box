@@ -19,7 +19,7 @@ use crate::subs;
 use crate::usersvc;
 use crate::foreign;
 use crate::singbox;
-use axum::extract::{Form, Path as AxPath, State};
+use axum::extract::{Form, Path as AxPath, Query, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::routing::post;
@@ -27,7 +27,7 @@ use axum::Router;
 use axum_extra::extract::cookie::Cookie as ExCookie;
 use axum_extra::extract::CookieJar;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -47,7 +47,12 @@ pub fn router(state: AppState) -> Router {
         .route("/ui", get(dashboard))
         .route("/ui/login", get(login_page).post(login_submit))
         .route("/ui/logout", get(logout))
+        .route("/ui/web", get(web_graph_page))
         .route("/ui/nodes", get(nodes_page))
+        .route("/ui/nodes/{id}/install-singbox", post(node_install_singbox))
+        .route("/ui/nodes/{id}/install-caddy", post(node_install_caddy))
+        .route("/ui/nodes/{id}/subs-push", post(node_subs_push))
+        .route("/ui/nodes/{id}/apply-merged", post(node_apply_merged))
         .route("/ui/nodes/{id}", get(node_detail).post(node_replace))
         .route("/ui/nodes/{id}/relay", axum::routing::post(node_relay))
         .route("/ui/users", get(users_page).post(user_add))
@@ -220,21 +225,154 @@ async fn dashboard(State(st): State<AppState>, jar: CookieJar) -> Response {
     authed(&st, &jar, Html({        let sf = load_store(&st);
         let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
         let (nodes, users, chains) = (sf.node_infos.len(), sf.users.len(), sf.chains.len());
+        let relays = sf
+            .node_infos
+            .iter()
+            .filter(|n| n.panel_relay && n.utility_installed(crate::model::UTILITY_CADDY))
+            .count();
+        let bot_on = sf
+            .settings
+            .as_ref()
+            .and_then(|s| s.telegram_bot.as_ref())
+            .map(|c| c.enabled)
+            .unwrap_or(false);
+        let card = |href: &str, title: &str, value: String| {
+            format!(
+                "<a class=\"card bg-base-200 hover:bg-base-300 p-4 text-center\" href=\"{href}\">\
+<div class=\"text-sm opacity-70\">{title}</div><div class=\"text-2xl\">{value}</div></a>"
+            )
+        };
         let cards = format!(
-            "<div class=\"stats stats-vertical sm:stats-horizontal shadow w-full\">\
-<div class=\"stat\"><div class=\"stat-title\">{}</div><div class=\"stat-value\">{nodes}</div></div>\
-<div class=\"stat\"><div class=\"stat-title\">{}</div><div class=\"stat-value\">{users}</div></div>\
-<div class=\"stat\"><div class=\"stat-title\">{}</div><div class=\"stat-value\">{chains}</div></div></div>",
-            t(lang, "dash.nodes"),
-            t(lang, "dash.users"),
-            t(lang, "dash.chains"),
+            "<div class=\"grid grid-cols-2 md:grid-cols-3 gap-3\">{}{}{}{}{}{}</div>",
+            card("/ui/web", &t(lang, "dash.web"), nodes.to_string()),
+            card("/ui/chains", &t(lang, "dash.chains_link"), chains.to_string()),
+            card("/ui/users", &t(lang, "dash.go_users"), users.to_string()),
+            card("/ui/subs", &t(lang, "dash.go_subs"), "→".to_string()),
+            card("/ui/settings", &t(lang, "dash.go_settings"), if bot_on { "🤖 on".into() } else { "🤖 off".into() }),
+            card("#", &t(lang, "nodes.relay_title"), relays.to_string()),
         );
         let empty = if nodes == 0 && users == 0 {
             format!("<div class=\"alert alert-info mt-4\">{}</div>", t(lang, "dash.empty"))
         } else {
             String::new()
         };
-        layout(lang, &t(lang, "dash.title"), "dash", &format!("<h1 class=\"text-2xl mb-4\">{}</h1>{cards}{empty}", t(lang, "dash.title")))
+        let web_link = if nodes > 0 {
+            format!("<a class=\"btn btn-primary mt-4\" href=\"/ui/web\">{}</a>", t(lang, "dash.web"))
+        } else {
+            String::new()
+        };
+        layout(
+            lang,
+            &t(lang, "dash.title"),
+            "dash",
+            &format!("<h1 class=\"text-2xl mb-4\">{}</h1>{cards}{empty}{web_link}", t(lang, "dash.title")),
+        )
+    }))
+}
+
+// ─── Паутина (/ui/web): SVG-граф нод и цепей (п.7, без JS-фреймворков) ──────
+
+/// Позиция ноды на эллипсе вокруг панели. Детерминированно по индексу.
+fn web_node_pos(i: usize, n: usize) -> (f64, f64) {
+    let (cx, cy) = (450.0, 250.0);
+    if n == 1 {
+        return (cx, cy - 170.0);
+    }
+    let angle = (i as f64) * std::f64::consts::TAU / n as f64 - std::f64::consts::FRAC_PI_2;
+    (cx + 320.0 * angle.cos(), cy + 195.0 * angle.sin())
+}
+
+fn render_web_graph(sf: &StoreFile, lang: Lang) -> String {
+    if sf.node_infos.is_empty() {
+        return format!(
+            "<h1 class=\"text-2xl mb-4\">{}</h1><div class=\"alert alert-info\">{}</div>",
+            t(lang, "web.title"),
+            t(lang, "chains.nodes_none")
+        );
+    }
+    let n = sf.node_infos.len();
+    let pos = |id: &str| -> (f64, f64) {
+        let i = sf
+            .node_infos
+            .iter()
+            .position(|x| x.host.id == id)
+            .unwrap_or(0);
+        web_node_pos(i, n)
+    };
+    let mut svg = String::from("<svg viewBox=\"0 0 900 520\" class=\"w-full bg-base-300 rounded-lg\">");
+    // Цепи: линии между нодами в порядке цепи + подпись у первого сегмента.
+    for (ci, c) in sf.chains.iter().enumerate() {
+        let pts: Vec<String> = c
+            .nodes
+            .iter()
+            .filter_map(|cn| {
+                let (x, y) = pos(&cn.id);
+                Some(format!("{x:.0},{y:.0}"))
+            })
+            .collect();
+        if pts.len() < 2 {
+            continue;
+        }
+        let colors = ["#34d399", "#f472b6", "#fbbf24", "#a78bfa", "#38bdf8"];
+        let color = colors[ci % colors.len()];
+        svg.push_str(&format!(
+            "<polyline points=\"{}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"2.5\"/>",
+            pts.join(" ")
+        ));
+        if let (Some(a), Some(b)) = (c.nodes.first(), c.nodes.get(1)) {
+            let (ax, ay) = pos(&a.id);
+            let (bx, by) = pos(&b.id);
+            let (mx, my) = ((ax + bx) / 2.0, (ay + by) / 2.0);
+            svg.push_str(&format!(
+                "<a href=\"/ui/chains/{}\"><text x=\"{mx:.0}\" y=\"{my:.0}\" fill=\"{color}\" font-size=\"13\">{}</text></a>",
+                c.name, c.name
+            ));
+        }
+    }
+    // Панель — центр паутины (оркестратор).
+    svg.push_str(&format!(
+        "<a href=\"/ui\"><circle cx=\"450\" cy=\"250\" r=\"34\" fill=\"#7c3aed\" stroke=\"#c4b5fd\" stroke-width=\"2\"/>\
+<text x=\"450\" y=\"255\" fill=\"white\" font-size=\"13\" text-anchor=\"middle\">{}</text></a>",
+        t(lang, "web.panel")
+    ));
+    // Ноды — кликабельные круги (жёлтая точка = реле включено).
+    for (i, node) in sf.node_infos.iter().enumerate() {
+        let (x, y) = web_node_pos(i, n);
+        let label: String = node.host.id.chars().take(16).collect();
+        let relay_dot = if node.panel_relay && node.utility_installed(crate::model::UTILITY_CADDY) {
+            format!(
+                "<circle cx=\"{:.0}\" cy=\"{:.0}\" r=\"6\" fill=\"#facc15\"/>",
+                x,
+                y - 27.0
+            )
+        } else {
+            String::new()
+        };
+        svg.push_str(&format!(
+            "<a href=\"/ui/nodes/{}\">\
+<circle cx=\"{x:.0}\" cy=\"{y:.0}\" r=\"27\" fill=\"#1d4ed8\" stroke=\"#93c5fd\" stroke-width=\"2\"/>\
+<text x=\"{x:.0}\" y=\"{y:.0}\" fill=\"white\" font-size=\"12\" text-anchor=\"middle\">{label}</text>\
+<text x=\"{x:.0}\" y=\"{y:.0}\" dy=\"42\" fill=\"#cbd5e1\" font-size=\"11\" text-anchor=\"middle\">{}</text>\
+{relay_dot}</a>",
+            node.host.id, node.host.addr,
+        ));
+    }
+    svg.push_str("</svg>");
+    format!(
+        "<h1 class=\"text-2xl mb-2\">{}</h1>\
+<p class=\"text-sm opacity-70 mb-3\">{}</p>{svg}\
+<p class=\"text-xs opacity-50 mt-2\">{}</p>",
+        t(lang, "web.title"),
+        t(lang, "web.hint"),
+        t(lang, "web.legend"),
+    )
+}
+
+async fn web_graph_page(State(st): State<AppState>, jar: CookieJar) -> Response {
+    authed(&st, &jar, Html({
+        let sf = load_store(&st);
+        let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+        layout(lang, &t(lang, "web.title"), "web", &render_web_graph(&sf, lang))
     }))
 }
 
@@ -282,103 +420,529 @@ async fn node_detail(
     State(st): State<AppState>,
     jar: CookieJar,
     AxPath(id): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     authed(&st, &jar, Html({
         let sf = load_store(&st);
         let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+        let tab = q.get("tab").map(|s| s.as_str()).unwrap_or("protocols");
         let body = match sf.node_infos.iter().find(|n| n.host.id == id) {
             None => format!("<div class=\"alert alert-error\">node {id}: not found</div>"),
             Some(n) => {
-                let mut ib_rows = String::new();
-                for ib in n.inbounds.iter() {
-                    ib_rows.push_str(&format!(
-                        "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
-                        ib.protocol,
-                        ib.port,
-                        ib.tag.as_deref().unwrap_or("—"),
-                    ));
-                }
-                let ib_table = if n.inbounds.is_empty() {
-                    "—".to_string()
-                } else {
-                    format!(
-                        "<table class=\"table table-sm\"><thead><tr><th>{}</th><th>{}</th><th>tag</th></tr></thead><tbody>{ib_rows}</tbody></table>",
-                        t(lang, "users.protocols"),
-                        t(lang, "nodes.addr"),
-                    )
-                };
-                let utils: Vec<String> = n
-                    .utilities
+                let tabs = [
+                    ("protocols", t(lang, "node.tabs.protocols")),
+                    ("utilities", t(lang, "node.tabs.utilities")),
+                    ("users", t(lang, "node.tabs.users")),
+                ];
+                let tab_bar = tabs
                     .iter()
-                    .map(|u| {
+                    .map(|(tid, label)| {
+                        let cls = if *tid == tab { "tab-active" } else { "" };
                         format!(
-                            "<span class=\"badge badge-sm {}\">{} {}</span>",
-                            if u.installed { "badge-success" } else { "badge-ghost" },
-                            u.name,
-                            u.version.as_deref().unwrap_or("")
+                            "<a class=\"tab {cls}\" href=\"/ui/nodes/{}?tab={tid}\">{label}</a>",
+                            n.host.id
                         )
                     })
-                    .collect();
-                // Реле панели: требует caddy (Go: "Install caddy before
-                // enabling the panel relay"), тумблер на карточке.
-                let relay_html = if n.utility_installed(crate::model::UTILITY_CADDY) {
-                    let badge = if n.panel_relay {
-                        format!("<span class=\"badge badge-success\">{}</span>", t(lang, "nodes.relay_on"))
-                    } else {
-                        format!("<span class=\"badge badge-ghost\">{}</span>", t(lang, "nodes.relay_off"))
-                    };
-                    let hint = if n.panel_relay {
-                        match n.tls_domain.as_deref() {
-                            Some(d) if !d.is_empty() => format!(" → https://panel.{d}"),
-                            _ => String::new(),
-                        }
-                    } else {
-                        String::new()
-                    };
-                    let btn = if n.panel_relay {
-                        t(lang, "nodes.relay_off_btn")
-                    } else {
-                        t(lang, "nodes.relay_on_btn")
-                    };
-                    format!(
-                        "{badge}\
-<form method=\"post\" action=\"/ui/nodes/{}/relay\" class=\"m-0\">\
-<button class=\"btn btn-sm\">{btn}</button></form>{hint}",
-                        n.host.id,
-                    )
-                } else {
-                    format!("<span class=\"text-sm opacity-60\">{}</span>", t(lang, "nodes.relay_needs_caddy"))
+                    .collect::<String>();
+                let content = match tab {
+                    "utilities" => node_tab_utilities(n, lang),
+                    "users" => node_tab_users(&sf, n, lang),
+                    _ => node_tab_protocols(n, lang),
                 };
                 format!(
-                    "<h1 class=\"text-2xl mb-2\">{}: {}</h1>\
-<p class=\"mb-4 opacity-70\">{} · {}</p>\
-<h2 class=\"text-lg mt-4 mb-2\">{}</h2>{ib_table}\
-<h2 class=\"text-lg mt-4 mb-2\">{}</h2><div class=\"flex gap-2\">{}</div>\
-<div class=\"card bg-base-200 p-4 mt-6\">\
-<h2 class=\"text-lg mb-2\">{}</h2>\
-<p class=\"text-sm opacity-70 mb-2\">{}</p>\
-<form method=\"post\" action=\"/ui/nodes/{}/replace\">\
-<button class=\"btn btn-warning\">{} sing-box</button>\
-</form></div>\
-<div class=\"card bg-base-200 p-4 mt-6\">\
-<h2 class=\"text-lg mb-2\">{}</h2>{relay_html}</div>",
+                    "<h1 class=\"text-2xl mb-1\">{}: {}</h1>\
+<p class=\"mb-3 opacity-70\">{} · {} · <a class=\"link\" href=\"/ui/web\">{}</a></p>\
+<div role=\"tablist\" class=\"tabs tabs-bordered mb-4\">{tab_bar}</div>{content}",
                     t(lang, "nodes.detail"),
                     n.host.id,
                     n.host.addr,
                     n.country.as_deref().unwrap_or("—"),
-                    t(lang, "nodes.inbounds"),
-                    t(lang, "nodes.utilities"),
-                    utils.join(" "),
-                    t(lang, "nodes.replace_title"),
-                    t(lang, "nodes.replace_hint"),
-                    n.host.id,
-                    t(lang, "nodes.replace_btn"),
-                    t(lang, "nodes.relay_title"),
+                    t(lang, "web.title"),
                 )
             }
         };
         layout(lang, &t(lang, "nodes.detail"), "nodes", &body)
     }))
+}
+
+/// Вкладка «Протоколы и бинари»: sing-box (версия по знаниям + кнопка
+/// установки/апгрейда), инбаунды, замена чужой панели.
+fn node_tab_protocols(n: &crate::model::NodeInfo, lang: Lang) -> String {
+    let sb = crate::model::find_utility(&n.utilities, "singbox")
+        .filter(|u| u.installed)
+        .map(|u| {
+            format!(
+                "{} {}",
+                u.version.as_deref().unwrap_or(""),
+                u.status.as_deref().unwrap_or("")
+            )
+        });
+    let sb_badge = match &sb {
+        Some(v) => format!("<span class=\"badge badge-success\">sing-box {v}</span>"),
+        None => format!(
+            "<span class=\"badge badge-ghost\">{}</span>",
+            t(lang, "node.singbox_none")
+        ),
+    };
+    let mut ib_rows = String::new();
+    for ib in n.inbounds.iter() {
+        ib_rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+            ib.protocol,
+            ib.port,
+            ib.tag.as_deref().unwrap_or("—"),
+        ));
+    }
+    let ib_table = if n.inbounds.is_empty() {
+        "—".to_string()
+    } else {
+        format!(
+            "<table class=\"table table-sm\"><thead><tr><th>{}</th><th>{}</th><th>tag</th></tr></thead><tbody>{ib_rows}</tbody></table>",
+            t(lang, "users.protocols"),
+            t(lang, "nodes.addr"),
+        )
+    };
+    format!(
+        "<div class=\"card bg-base-200 p-4 mb-4\">\
+<h2 class=\"text-lg mb-2\">{}</h2><div class=\"flex items-center gap-3\">{sb_badge}\
+<form method=\"post\" action=\"/ui/nodes/{}/install-singbox\" class=\"m-0\">\
+<button class=\"btn btn-sm\">{}</button></form>\
+<form method=\"post\" action=\"/ui/nodes/{}/apply-merged\" class=\"m-0\">\
+<button class=\"btn btn-sm\">{}</button></form></div></div>\
+<h2 class=\"text-lg mb-2\">{}</h2>{ib_table}\
+<div class=\"card bg-base-200 p-4 mt-4\">\
+<h2 class=\"text-lg mb-2\">{}</h2>\
+<p class=\"text-sm opacity-70 mb-2\">{}</p>\
+<form method=\"post\" action=\"/ui/nodes/{}/replace\">\
+<button class=\"btn btn-warning\">{} sing-box</button>\
+</form></div>",
+        t(lang, "node.singbox_title"),
+        n.host.id,
+        t(lang, "node.singbox_install"),
+        n.host.id,
+        t(lang, "node.apply_merged"),
+        t(lang, "node.inbounds_title"),
+        t(lang, "nodes.replace_title"),
+        t(lang, "nodes.replace_hint"),
+        n.host.id,
+        t(lang, "nodes.replace_btn"),
+    )
+}
+
+/// Вкладка «Утилиты»: caddy (страница подписок + реле панели), пуш подписок,
+/// бейджи знаний, заметка про бота/панель.
+fn node_tab_utilities(n: &crate::model::NodeInfo, lang: Lang) -> String {
+    let caddy_installed = n.utility_installed(crate::model::UTILITY_CADDY);
+    let caddy_version = crate::model::find_utility(&n.utilities, crate::model::UTILITY_CADDY)
+        .and_then(|u| u.version.clone())
+        .unwrap_or_default();
+    let caddy_badge = if caddy_installed {
+        format!("<span class=\"badge badge-success\">caddy {caddy_version}</span>")
+    } else {
+        format!(
+            "<span class=\"badge badge-ghost\">caddy — {}</span>",
+            t(lang, "node.singbox_none")
+        )
+    };
+    let relay_html = if caddy_installed {
+        let badge = if n.panel_relay {
+            format!("<span class=\"badge badge-success\">{}</span>", t(lang, "nodes.relay_on"))
+        } else {
+            format!("<span class=\"badge badge-ghost\">{}</span>", t(lang, "nodes.relay_off"))
+        };
+        let hint = if n.panel_relay {
+            match n.tls_domain.as_deref() {
+                Some(d) if !d.is_empty() => format!(" → https://panel.{d}"),
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        let btn = if n.panel_relay {
+            t(lang, "nodes.relay_off_btn")
+        } else {
+            t(lang, "nodes.relay_on_btn")
+        };
+        format!(
+            "{badge}\
+<form method=\"post\" action=\"/ui/nodes/{}/relay\" class=\"m-0\">\
+<button class=\"btn btn-sm\">{btn}</button></form>{hint}",
+            n.host.id,
+        )
+    } else {
+        format!(
+            "<span class=\"text-sm opacity-60\">{}</span>",
+            t(lang, "nodes.relay_needs_caddy")
+        )
+    };
+    let utils: Vec<String> = n
+        .utilities
+        .iter()
+        .filter(|u| u.installed && u.name != crate::model::UTILITY_CADDY)
+        .map(|u| {
+            format!(
+                "<span class=\"badge badge-sm badge-ghost\">{} {}</span>",
+                u.name,
+                u.version.as_deref().unwrap_or("")
+            )
+        })
+        .collect();
+    format!(
+        "<div class=\"card bg-base-200 p-4 mb-4\">\
+<h2 class=\"text-lg mb-2\">{}</h2><div class=\"flex items-center gap-3 flex-wrap\">{caddy_badge}\
+<form method=\"post\" action=\"/ui/nodes/{}/install-caddy\" class=\"m-0 flex gap-2\">\
+<input name=\"domain\" value=\"{}\" class=\"input input-bordered input-sm\" placeholder=\"{}\" required>\
+<button class=\"btn btn-sm\">{}</button></form></div>\
+<p class=\"text-sm opacity-70 mt-2\">{}</p>\
+<div class=\"mt-2\">{relay_html}</div>\
+<p class=\"text-sm opacity-70 mt-2\">{}</p></div>\
+<div class=\"card bg-base-200 p-4 mb-4\">\
+<form method=\"post\" action=\"/ui/nodes/{}/subs-push\" class=\"m-0\">\
+<button class=\"btn btn-sm\">{}</button></form></div>\
+<div class=\"card bg-base-200 p-4\">\
+<h2 class=\"text-lg mb-2\">{}</h2><div class=\"flex gap-2 flex-wrap\">{}</div></div>",
+        t(lang, "node.caddy_title"),
+        n.host.id,
+        n.tls_domain.as_deref().unwrap_or(""),
+        t(lang, "node.caddy_domain"),
+        t(lang, "node.caddy_install"),
+        t(lang, "node.caddy_note"),
+        t(lang, "node.relay_note"),
+        n.host.id,
+        t(lang, "node.subs_push"),
+        t(lang, "nodes.utilities"),
+        utils.join(" "),
+    )
+}
+
+/// Вкладка «Клиенты»: юзеры с доступом через ноду (креды vs инбаунды или
+/// цепь, проходящая через ноду).
+fn node_tab_users(sf: &StoreFile, n: &crate::model::NodeInfo, lang: Lang) -> String {
+    let has_access = |u: &crate::model::User| -> bool {
+        if u.chain_names.iter().any(|cn| {
+            sf.chains
+                .iter()
+                .any(|c| c.name == *cn && c.nodes.iter().any(|cn2| cn2.id == n.host.id))
+        }) {
+            return true;
+        }
+        for ib in n.inbounds.iter() {
+            match ib.protocol.as_str() {
+                "vless-reality" => {
+                    if !crate::model::s(&u.vless_uuid).is_empty() {
+                        return true;
+                    }
+                }
+                "mieru" => {
+                    if !crate::model::s(&u.mieru_username).is_empty()
+                        && !crate::model::s(&u.mieru_password).is_empty()
+                    {
+                        return true;
+                    }
+                }
+                "naive" => {
+                    if !crate::model::s(&u.naive_username).is_empty()
+                        && !crate::model::s(&u.naive_password).is_empty()
+                    {
+                        return true;
+                    }
+                }
+                "awg" => {
+                    if u.protocols.iter().any(|p| p == "awg") {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    let mut rows = String::new();
+    for u in sf.users.iter() {
+        if has_access(u) {
+            rows.push_str(&format!(
+                "<tr><td><a class=\"link\" href=\"/ui/users/{}/links\">{}</a></td><td>{}</td></tr>",
+                u.id,
+                u.name,
+                u.compute_status(),
+            ));
+        }
+    }
+    let table = if rows.is_empty() {
+        format!("<p class=\"opacity-70\">{}</p>", t(lang, "users.none"))
+    } else {
+        format!(
+            "<table class=\"table\"><thead><tr><th>{}</th><th>{}</th></tr></thead><tbody>{rows}</tbody></table>",
+            t(lang, "users.name"),
+            t(lang, "users.status"),
+        )
+    };
+    format!(
+        "<h2 class=\"text-lg mb-2\">{}</h2>{table}\
+<p class=\"text-sm opacity-70 mt-2\">{}</p>",
+        t(lang, "node.users_title"),
+        t(lang, "node.users_hint"),
+    )
+}
+
+/// Кнопка «Установить/обновить sing-box»: бинарь+юнит+рестарт, живой конфиг
+/// не трогается (stage_config=false). Версия пишется в знания (utilities).
+async fn node_install_singbox(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let sf = Arc::new(Mutex::new(load_store(&st)));
+    let lang = normalize(&sf.lock().unwrap().settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    let result: Result<Vec<String>, String> = async {
+        let (use_sudo, keys) = {
+            let sf = sf.lock().unwrap();
+            let node = sf
+                .node_infos
+                .iter()
+                .find(|n| n.host.id == id)
+                .ok_or("node not found")?;
+            (
+                node.use_sudo,
+                sf.settings.as_ref().map(|s| s.ssh_keys.clone()).unwrap_or_default(),
+            )
+        };
+        let host = {
+            let sf = sf.lock().unwrap();
+            sf.node_infos
+                .iter()
+                .find(|n| n.host.id == id)
+                .map(|n| n.host.clone())
+                .ok_or("node not found")?
+        };
+        let cred =
+            crate::ssh::resolve_credential(&host.key_path, &keys).map_err(|e| e.to_string())?;
+        let mut client = crate::ssh::SshClient::connect(
+            &host.addr,
+            &host.user,
+            &cred,
+            Box::new(crate::ssh::StoreGate { store: sf.clone() }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let ver = crate::install::deploy_singbox(&mut client, use_sudo, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        client.close().await;
+        let mut sf = sf.lock().unwrap();
+        let n = sf.node_infos.iter_mut().find(|n| n.host.id == id);
+        if let Some(n) = n {
+            match crate::model::find_utility_mut(&mut n.utilities, "singbox") {
+                Some(u) => {
+                    u.installed = true;
+                    u.version = Some(ver.clone());
+                }
+                None => n.utilities.0.push(crate::model::UtilityState {
+                    name: "singbox".into(),
+                    installed: true,
+                    version: Some(ver.clone()),
+                    ..Default::default()
+                }),
+            }
+        }
+        Ok(vec![format!("sing-box: {ver}")])
+    }
+    .await;
+    node_op_result_page(&lang, &id, &t(lang, "node.singbox_install"), result)
+}
+
+/// Общая страница отчёта нодовой операции (ok / error + шаги + назад).
+fn node_op_result_page(
+    lang: &Lang,
+    id: &str,
+    title: &str,
+    result: Result<Vec<String>, String>,
+) -> Response {
+    let body = match result {
+        Ok(steps) => {
+            let list: String = steps.iter().map(|s| format!("<li>{s}</li>")).collect();
+            format!(
+                "<div class=\"alert alert-success\">{title}: ok</div>\
+<ul class=\"list-disc ml-6\">{list}</ul><a class=\"btn\" href=\"/ui/nodes/{id}\">← {}</a>",
+                t(*lang, "nodes.detail"),
+            )
+        }
+        Err(e) => format!(
+            "<div class=\"alert alert-error\">{e}</div><a class=\"btn\" href=\"/ui/nodes/{id}\">← {}</a>",
+            t(*lang, "nodes.detail"),
+        ),
+    };
+    Html(layout(*lang, title, "nodes", &body)).into_response()
+}
+
+/// Коннект к ноде по её NodeInfo (креды из стора, TOFU через StoreGate).
+async fn node_op_connect(
+    sf: &Arc<Mutex<StoreFile>>,
+    id: &str,
+) -> Result<(crate::ssh::SshClient, bool, crate::model::NodeInfo), String> {
+    let (host, use_sudo) = {
+        let sf = sf.lock().unwrap();
+        let n = sf
+            .node_infos
+            .iter()
+            .find(|n| n.host.id == id)
+            .ok_or_else(|| format!("node {id}: not found"))?;
+        (n.host.clone(), n.use_sudo)
+    };
+    let keys = sf
+        .lock()
+        .unwrap()
+        .settings
+        .as_ref()
+        .map(|s| s.ssh_keys.clone())
+        .unwrap_or_default();
+    let cred = crate::ssh::resolve_credential(&host.key_path, &keys).map_err(|e| e.to_string())?;
+    let client = crate::ssh::SshClient::connect(
+        &host.addr,
+        &host.user,
+        &cred,
+        Box::new(crate::ssh::StoreGate { store: sf.clone() }),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let node = sf
+        .lock()
+        .unwrap()
+        .node_infos
+        .iter()
+        .find(|n| n.host.id == id)
+        .cloned()
+        .ok_or("node vanished")?;
+    Ok((client, use_sudo, node))
+}
+
+/// Кнопка «Установить caddy» (домен формы) + маркировка знаний.
+async fn node_install_caddy(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(id): AxPath<String>,
+    Form(f): Form<CaddyForm>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let sf = Arc::new(Mutex::new(load_store(&st)));
+    let lang = normalize(&sf.lock().unwrap().settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    let result: Result<Vec<String>, String> = async {
+        let (mut client, use_sudo, node) = node_op_connect(&sf, &id).await?;
+        let revision = sf.lock().unwrap().revision;
+        let rep = crate::caddy::install_caddy(&mut client, use_sudo, &node, f.domain.trim(), revision)
+            .await
+            .map_err(|e| e.to_string())?;
+        {
+            let mut sf = sf.lock().unwrap();
+            let now = crate::ssh::now_rfc3339();
+            let n = sf.node_infos.iter_mut().find(|n| n.host.id == id);
+            if let Some(n) = n {
+                n.tls_domain = Some(f.domain.trim().to_string());
+                match crate::model::find_utility_mut(&mut n.utilities, crate::model::UTILITY_CADDY) {
+                    Some(u) => {
+                        u.installed = true;
+                        u.version = Some(crate::caddy::CADDY_VERSION.to_string());
+                        u.installed_at = Some(now.clone());
+                        u.revision = revision;
+                        u.status = Some("ok".into());
+                    }
+                    None => n.utilities.0.push(crate::model::UtilityState {
+                        name: crate::model::UTILITY_CADDY.into(),
+                        installed: true,
+                        version: Some(crate::caddy::CADDY_VERSION.to_string()),
+                        installed_at: Some(now),
+                        revision,
+                        status: Some("ok".into()),
+                    }),
+                }
+            }
+        }
+        let _ = crate::store::write_store_file(&st.store_path, &sf.lock().unwrap());
+        client.close().await;
+        Ok(rep)
+    }
+    .await;
+    node_op_result_page(&lang, &id, &t(lang, "node.caddy_install"), result)
+}
+
+#[derive(Deserialize)]
+pub struct CaddyForm {
+    pub domain: String,
+}
+
+/// Кнопка «Запушить подписки»: push_node_subscriptions на эту ноду.
+async fn node_subs_push(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let sf = Arc::new(Mutex::new(load_store(&st)));
+    let lang = normalize(&sf.lock().unwrap().settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    let result: Result<Vec<String>, String> = async {
+        let (mut client, use_sudo, _node) = node_op_connect(&sf, &id).await?;
+        let sfc = sf.lock().unwrap().clone();
+        let written = crate::subs::push_node_subscriptions(&mut client, &sfc, use_sudo)
+            .await
+            .map_err(|e| e.to_string())?;
+        client.close().await;
+        Ok(vec![format!(
+            "{}: {written} → {}",
+            t(lang, "node.subs_pushed"),
+            crate::caddy::SUB_DIR
+        )])
+    }
+    .await;
+    node_op_result_page(&lang, &id, &t(lang, "node.subs_push"), result)
+}
+
+/// Кнопка «Применить merged-конфиг из стора» (Go: ApplyMergedNode): нода
+/// приводится к состоянию стора — инбаунды NodeInfo + юзеры с кредами.
+async fn node_apply_merged(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let sf = Arc::new(Mutex::new(load_store(&st)));
+    let lang = normalize(&sf.lock().unwrap().settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    let result: Result<Vec<String>, String> = async {
+        let node = sf
+            .lock()
+            .unwrap()
+            .node_infos
+            .iter()
+            .find(|n| n.host.id == id)
+            .cloned()
+            .ok_or("node not found")?;
+        let (mut client, use_sudo, _node) = node_op_connect(&sf, &id).await?;
+        let users: Vec<crate::model::User> = sf.lock().unwrap().users.0.clone();
+        let cfg = crate::singbox::generate_merged_node(
+            &node,
+            &users,
+            &[], // mtproxy node-level список из стора подтянется в отдельном срезе
+            &crate::singbox::RoutingPlan::default(),
+            "",
+        )?;
+        let content = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+        let n_in = node.inbounds.len();
+        let msg = crate::applier::push_config(&mut client, &content, use_sudo)
+            .await
+            .map_err(|e| e.to_string())?;
+        client.close().await;
+        Ok(vec![format!("inbounds: {n_in}; {}", msg)])
+    }
+    .await;
+    node_op_result_page(&lang, &id, &t(lang, "node.apply_merged"), result)
 }
 
 /// Кнопка «Заменить» (запрос владельца v2): сохранить настройки панели →/// остановить чужую → наш sing-box → конфиг из импорта; фейл → панель

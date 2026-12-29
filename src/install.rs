@@ -176,6 +176,9 @@ rm -rf /tmp/sing-box-install\n"
 pub async fn deploy_singbox<P: Prober + Send>(
     p: &mut P,
     use_sudo: bool,
+    // true = залить минимальный staging-конфиг (замена панели); false =
+    // только бинарь+юнит+рестарт — кнопка UI не затирает живой конфиг
+    stage_config: bool,
 ) -> Result<String, SshError> {
     // 0. dirs (cert — в рендере через rcgen, node-side openssl не нужен)
     p.probe(&priv_cmd(use_sudo, &format!("mkdir -p {CONFIG_DIR} {LOG_DIR}")), Duration::from_secs(60))
@@ -201,17 +204,21 @@ pub async fn deploy_singbox<P: Prober + Send>(
         p.probe("systemctl daemon-reload", Duration::from_secs(60)).await?;
     }
 
-    // 3. минимальный валидный конфиг (свежий деплой не стартует с пустотой)
-    let minimal = "{\"log\":{\"level\":\"info\"},\"inbounds\":[],\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}";
-    if use_sudo {
-        p.upload(minimal, "/tmp/angry-min-config.json", 0o644).await?;
-        p.probe(
-            &sudo_bash(true, &format!("cp /tmp/angry-min-config.json {CONFIG_FILE} && chmod 644 {CONFIG_FILE} && rm -f /tmp/angry-min-config.json")),
-            Duration::from_secs(30),
-        )
-        .await?;
-    } else {
-        p.upload(minimal, CONFIG_FILE, 0o644).await?;
+    // 3. минимальный валидный конфиг (свежий деплой не стартует с пустотой).
+    // Только при stage_config: кнопка UI «обновить бинарь» живой конфиг не
+    // трогает (n1: инбаунды должны пережить апгрейд).
+    if stage_config {
+        let minimal = "{\"log\":{\"level\":\"info\"},\"inbounds\":[],\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}";
+        if use_sudo {
+            p.upload(minimal, "/tmp/angry-min-config.json", 0o644).await?;
+            p.probe(
+                &sudo_bash(true, &format!("cp /tmp/angry-min-config.json {CONFIG_FILE} && chmod 644 {CONFIG_FILE} && rm -f /tmp/angry-min-config.json")),
+                Duration::from_secs(30),
+            )
+            .await?;
+        } else {
+            p.upload(minimal, CONFIG_FILE, 0o644).await?;
+        }
     }
 
     // 4. reload + enable + reset-failed + restart (всё в одном bash)
@@ -323,7 +330,7 @@ pub async fn replace_panel<P: Prober + Send>(
 
     // 3-4. Деплой нашего sing-box + push конфига
     let deploy_result = async {
-        deploy_singbox(p, use_sudo).await?;
+        deploy_singbox(p, use_sudo, true).await?;
         let cfg = crate::singbox::generate_merged_node_from_imports(&imported)
             .map_err(|e| SshError::Ssh(e.to_string()))?;
         let content = serde_json::to_string_pretty(&cfg).map_err(|e| SshError::Ssh(e.to_string()))?;
@@ -415,7 +422,7 @@ mod tests {
     #[tokio::test]
     async fn deploy_skips_binary_when_patched() {
         let mut p = FakeProber::new();
-        deploy_singbox(&mut p, false).await.unwrap();
+        deploy_singbox(&mut p, false, true).await.unwrap();
         // наш бинарь уже стоит → скачки не было
         assert!(!p.had("curl -fsSL"));
         assert!(p.had("systemctl daemon-reload"));
@@ -426,7 +433,7 @@ mod tests {
     #[tokio::test]
     async fn deploy_downloads_foreign_binary() {
         let mut p = FakeProber::new().with_fail("version 2>/dev/null", 1);
-        deploy_singbox(&mut p, false).await.unwrap();
+        deploy_singbox(&mut p, false, true).await.unwrap();
         assert!(p.had("curl -fsSL"));
         assert!(p.had("sha256sum -c -"));
         assert!(p.had("4272d04d"), "amd64 пин в скрипте");
