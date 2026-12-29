@@ -139,9 +139,14 @@ Naive+Mieru.
     ip_forward persist), клиентский .conf на странице юзера. Живой прогон
     на n1: awg-quick@awg0 ACTIVE (51841), ядро применило jc/s/h из
     phenomenonRT, sing-box-tun UP, FORWARD правила, клиентский .conf готов
-    (data-plane e2e — с устройства AmneziaWG). Осталось: AWG chain-entry/
-    transport (материал на цепях), AWG3 userspace fallback, apt-установка
-    amneziawg на свежих нодах, HTMX-фрагменты.
+    (data-plane e2e — с устройства AmneziaWG). AWG CHAIN-ENTRY/TRANSPORT ГОТОВ (a5139f2): материал на цепях (транспорт
+    10.9.0.x + entry-пара + сид phenomenonRT, всё Rule 5), kernel awg0.conf с
+    [Peer] на юзера (multi-peer), клиентский .conf цепи на странице юзера,
+    merged-деплой (standalone-инбаунды не затираются, Go buildMergedNodeConfig),
+    коллизия awg0 — громкое предупреждение (Go #10), форма создания цепи:
+    transport=awg + юзер-протокол. LIVE e2e на n1: push, awg0 active, mieru
+    пережил, restore. Осталось: AWG3 userspace fallback, apt-установка
+    amneziawg на свежих нодах, mtproxy из UI, SSH-key менеджер, HTMX-фрагменты.
     SELF-INSTALL (п.4) ГОТОВ: ssh install-self (headless-инстанс: systemd
     unit angry-box.service, store /var/lib/angry-box, тарболл релиза со
     стабильными именами angry-box-v2-linux-<arch>.tar.gz + sha256
