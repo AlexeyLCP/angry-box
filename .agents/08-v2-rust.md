@@ -115,14 +115,17 @@ Naive+Mieru.
    restart → probe is-active×3 + journalctl → rollback → cleanup.
    CLI: `ssh apply --config F`. shortcut: ensureCert/pushRuleSetAssets — не
    нужны (cert в конфиге rcgen'ом; rule_set — срез 3); withHostLock — с UI.
-8. [~] Web UI — СРЕЗ 1 + СТРАНИЦА SETTINGS ГОТОВЫ (`src/web.rs`, `src/i18n.rs`,
-   `src/usersvc.rs`): auth (bcrypt $2y$, first-run PANEL_PASSWORD), сессии,
-   дашборд, ноды+карточка (+реле-тумблер), клиенты (add-форма, клиентские
-   URI), подписки (/ui/subs + публичный /sub/{token}), СТРАНИЦА SETTINGS:
-   язык (ru/en — горячая, бот читает из стора per-message), SNI, бот
-   (enable/token/admins/notify; токен — через перезапуск serve, остальные
-   горячие; merge-функция под тестами). Осталось: страницы chains,
-   HTMX-фрагменты карточек, adopted-карточки из inspect.
+8. [~] Web UI — СРЕЗ 1 + SETTINGS + CHAINS ГОТОВЫ (`src/web.rs`, `src/i18n.rs`,
+   `src/usersvc.rs`, `src/chains.rs`): auth (bcrypt $2y$, first-run
+   PANEL_PASSWORD), сессии, дашборд, ноды+карточка (+реле-тумблер), клиенты
+   (add-форма, клиентские URI), подписки (/ui/subs + публичный /sub/{token}),
+   settings (язык hot, SNI, бот; токен — перезапуск serve), СТРАНИЦА CHAINS
+   (п.7): список + create (валидация заморозок громко, материал транзита
+   идемпотентен — Rule 5), детальная с ТОПОЛОГИЕЙ (плоский список
+   inbound/outbound), присвоение юзеров (chain_names), DEPLOY по нодам
+   (render_chain_node → push_config, стоп на первом фейле, отчёт), delete.
+   Живой прогон на n1: create→detail→users→deploy (entry на 18443, sing-box
+   active)→delete. Осталось: HTMX-фрагменты карточек, adopted-карточки.
 9. [x] Подписки per-user → `src/subs.rs` (порт subscription.go + sub_clash.go +
    sub_singbox.go): collect_user_links (единый источник ссылок), форматы
    raw/b64/clash (AWG wireguard+amnezia-wg-option, vless-reality)/singbox

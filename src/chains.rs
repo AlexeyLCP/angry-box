@@ -456,6 +456,99 @@ pub fn chain_topology(chain: &Chain) -> Vec<(String, &'static str, String, Strin
     out
 }
 
+/// Идемпотентный материал транзита (Rule 5: существующие ключи не трогаем —
+/// клиенты никогда не переконфигурируются на редеплое). Заполняет missing:
+/// transit_uuid/priv_key/short_id для каждой ноды цепи.
+pub fn ensure_chain_material(chain: &mut Chain) {
+    for n in chain.nodes.0.iter_mut() {
+        if s(&n.transit_uuid).is_empty() {
+            n.transit_uuid = Some(crate::crypto::uuid4());
+        }
+        if s(&n.transit_priv_key).is_empty() {
+            n.transit_priv_key = Some(crate::crypto::wg_keypair().0);
+        }
+        if s(&n.transit_short_id).is_empty() {
+            n.transit_short_id = Some(crate::crypto::random_hex(4));
+        }
+    }
+}
+
+/// Юзеры цепи: chain_names содержит имя цепи И есть vless-креды (п.7:
+/// цепь = проводка; доступ юзера — присвоение имени цепи).
+pub fn chain_users<'a>(sf: &'a crate::model::StoreFile, chain_name: &str) -> Vec<&'a User> {
+    sf.users
+        .iter()
+        .filter(|u| {
+            !s(&u.vless_uuid).is_empty() && u.chain_names.iter().any(|c| c == chain_name)
+        })
+        .collect()
+}
+
+/// Присвоение юзеров цепи: выбранные получают имя цепи в chain_names,
+/// остальные теряют его. Возвращает число изменённых юзеров.
+pub fn assign_chain_users(
+    sf: &mut crate::model::StoreFile,
+    chain_name: &str,
+    selected_ids: &[String],
+) -> usize {
+    let mut changed = 0;
+    for u in sf.users.0.iter_mut() {
+        let has = u.chain_names.iter().any(|c| c == chain_name);
+        let want = selected_ids.iter().any(|id| *id == u.id);
+        if has == want {
+            continue;
+        }
+        if want {
+            u.chain_names.0.push(chain_name.to_string());
+        } else {
+            u.chain_names.0.retain(|c| c != chain_name);
+        }
+        changed += 1;
+    }
+    changed
+}
+
+/// Валидация создания цепи: транспорт не заморожен и портирован,
+/// юзер-протокол vless-reality (AWG entry/tuic — громкий отказ), имя уникально.
+pub fn validate_chain_create(
+    name: &str,
+    transport: &str,
+    user_protocol: &str,
+    existing: &[Chain],
+    node_count: usize,
+) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("имя цепи пустое".into());
+    }
+    if existing.iter().any(|c| c.name == name) {
+        return Err(format!("цепь \"{name}\" уже существует"));
+    }
+    if node_count == 0 {
+        return Err("не выбрано ни одной ноды".into());
+    }
+    match user_protocol {
+        crate::model::USER_PROTOCOL_VLESS_REALITY => {}
+        crate::model::USER_PROTOCOL_AWG => {
+            return Err("AWG user-entry — отдельный срез (kernel material pipeline); сейчас: vless-reality".into())
+        }
+        crate::model::USER_PROTOCOL_TUIC => {
+            return Err("TUIC заморожен (frozen) — не поддерживается".into())
+        }
+        other => return Err(format!("неизвестный юзер-протокол \"{other}\"")),
+    }
+    match transport {
+        crate::model::TRANSPORT_REALITY | crate::model::TRANSPORT_XHTTP => {}
+        crate::model::TRANSPORT_AWG => {
+            return Err("AWG inter-node transport — отдельный срез (материал транзита); сейчас: reality/xhttp".into())
+        }
+        crate::model::TRANSPORT_HYSTERIA2 => {
+            return Err("Hysteria2 transport заморожен (frozen) — не поддерживается".into())
+        }
+        other => return Err(format!("неизвестный транспорт \"{other}\"")),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,5 +754,80 @@ mod tests {
         assert_eq!(topo[1].1, "outbound");
         assert_eq!(topo[1].2, "ch-c1-out-awg-b");
         assert_eq!(topo[2].1, "inbound");
+    }
+
+    #[test]
+    fn material_is_idempotent() {
+        // Rule 5: существующие ключи не перегенерируются
+        let mut ch = Chain {
+            name: "c1".into(),
+            nodes: crate::model::List(vec![node("a", "1.1.1.1:22"), node("b", "2.2.2.2:22")]),
+            ..Default::default()
+        };
+        ensure_chain_material(&mut ch);
+        let (uuid_a, priv_a, sid_a) = (
+            s(&ch.nodes.0[0].transit_uuid).to_string(),
+            s(&ch.nodes.0[0].transit_priv_key).to_string(),
+            s(&ch.nodes.0[0].transit_short_id).to_string(),
+        );
+        assert!(!uuid_a.is_empty() && !priv_a.is_empty() && !sid_a.is_empty());
+        ensure_chain_material(&mut ch);
+        assert_eq!(s(&ch.nodes.0[0].transit_uuid), uuid_a);
+        assert_eq!(s(&ch.nodes.0[0].transit_priv_key), priv_a);
+        assert_eq!(s(&ch.nodes.0[0].transit_short_id), sid_a);
+        // ключи уникальны по нодам
+        assert_ne!(
+            s(&ch.nodes.0[0].transit_priv_key),
+            s(&ch.nodes.0[1].transit_priv_key)
+        );
+    }
+
+    #[test]
+    fn assign_users_sets_chain_names() {
+        let mut sf = crate::model::StoreFile::new();
+        for (i, name) in ["u1", "u2"].iter().enumerate() {
+            let mut u = crate::model::User {
+                name: (*name).into(),
+                ..Default::default()
+            };
+            u.id = format!("id-{i}");
+            u.vless_uuid = Some(crate::crypto::uuid4());
+            sf.users.0.push(u);
+        }
+        let id1 = sf.users.0[0].id.clone();
+        assert_eq!(assign_chain_users(&mut sf, "c1", &[id1.clone()]), 1);
+        assert!(sf.users.0[0].chain_names.iter().any(|c| c == "c1"));
+        assert!(sf.users.0[1].chain_names.is_empty());
+        // снятие выделения — удаляет имя
+        assert_eq!(assign_chain_users(&mut sf, "c1", &[]), 1);
+        assert!(sf.users.0[0].chain_names.is_empty());
+    }
+
+    #[test]
+    fn create_validation_loud() {
+        let existing = vec![Chain {
+            name: "c1".into(),
+            ..Default::default()
+        }];
+        assert!(validate_chain_create("", "reality", "vless-reality", &existing, 2).is_err());
+        assert!(validate_chain_create("c1", "reality", "vless-reality", &existing, 2).is_err());
+        assert!(validate_chain_create("c2", "reality", "vless-reality", &existing, 0).is_err());
+        assert!(validate_chain_create("c2", "hysteria2", "vless-reality", &existing, 2)
+            .unwrap_err()
+            .contains("заморожен"));
+        assert!(validate_chain_create("c2", "reality", "tuic", &existing, 2)
+            .unwrap_err()
+            .contains("заморожен"));
+        assert!(validate_chain_create("c2", "awg", "vless-reality", &existing, 2)
+            .unwrap_err()
+            .contains("отдельный срез"));
+        assert!(validate_chain_create("c2", "reality", "awg", &existing, 2)
+            .unwrap_err()
+            .contains("отдельный срез"));
+        assert!(validate_chain_create("c2", "xhttp", "vless-reality", &existing, 2).is_ok());
+        assert!(
+            validate_chain_create("c2", "reality", "vless-reality", &existing, 1).is_ok(),
+            "1 нода валидна (entry-only)"
+        );
     }
 }

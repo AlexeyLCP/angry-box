@@ -22,6 +22,7 @@ use crate::singbox;
 use axum::extract::{Form, Path as AxPath, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
+use axum::routing::post;
 use axum::Router;
 use axum_extra::extract::cookie::Cookie as ExCookie;
 use axum_extra::extract::CookieJar;
@@ -52,6 +53,11 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/users", get(users_page).post(user_add))
         .route("/ui/users/{id}/links", get(user_links))
         .route("/ui/subs", get(subs_page))
+        .route("/ui/chains", get(chains_page).post(chains_create))
+        .route("/ui/chains/{name}", get(chain_detail))
+        .route("/ui/chains/{name}/users", post(chain_users_set))
+        .route("/ui/chains/{name}/deploy", post(chain_deploy))
+        .route("/ui/chains/{name}/delete", post(chain_delete))
         .route("/ui/settings", get(settings_page).post(settings_save))
         // ПУБЛИЧНЫЙ эндпоинт (вне auth): клиентские приложения Basic-Auth
         // не шлют — как в Go (registration на mux напрямую).
@@ -499,6 +505,367 @@ async fn node_relay(
             Redirect::to(&format!("/ui/nodes/{id}")).into_response()
         }
     }
+}
+
+// ─── Chains (п.7: цепь = проводка outbound→inbound между нодами) ────────────
+
+fn chains_list_html(sf: &StoreFile, lang: Lang) -> String {
+    let mut rows = String::new();
+    for c in sf.chains.iter() {
+        let users_n = crate::chains::chain_users(sf, &c.name).len();
+        rows.push_str(&format!(
+            "<tr><td><a class=\"link\" href=\"/ui/chains/{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            c.name,
+            c.name,
+            c.transport.as_deref().unwrap_or("—"),
+            c.user_protocol.as_deref().unwrap_or("—"),
+            c.nodes.len(),
+            users_n,
+        ));
+    }
+    let table = if sf.chains.is_empty() {
+        format!("<p class=\"opacity-70\">{}</p>", t(lang, "chains.none"))
+    } else {
+        format!(
+            "<table class=\"table\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>{rows}</tbody></table>",
+            t(lang, "chains.name"),
+            t(lang, "chains.transport"),
+            t(lang, "users.protocols"),
+            t(lang, "chains.nodes"),
+            t(lang, "chains.users"),
+        )
+    };
+    let mut node_opts = String::new();
+    for n in sf.node_infos.iter() {
+        node_opts.push_str(&format!(
+            "<option value=\"{}\">{} ({})</option>",
+            n.host.id, n.host.id, n.host.addr
+        ));
+    }
+    let strategy_opts = [
+        ("fallback", "fallback"),
+        ("urltest", "urltest"),
+        ("failover", "failover"),
+        ("selector", "selector"),
+        ("bond", "bond"),
+    ]
+    .iter()
+    .map(|(v, label)| format!("<option value=\"{v}\"{}>{}</option>", sel_attr(v, "fallback"), label))
+    .collect::<String>();
+    let node_hint = if sf.node_infos.is_empty() {
+        format!("<p class=\"text-sm opacity-70\">{}</p>", t(lang, "chains.nodes_none"))
+    } else {
+        String::new()
+    };
+    format!(
+        "<h1 class=\"text-2xl mb-4\">{}</h1>{table}{node_hint}\
+<div class=\"card bg-base-200 p-4 mt-6\">\
+<h2 class=\"text-lg mb-2\">{}</h2>\
+<form method=\"post\" action=\"/ui/chains\" class=\"flex flex-col gap-2\">\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<input name=\"name\" class=\"input input-bordered w-full\" required></div>\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<select name=\"nodes\" class=\"select select-bordered w-full\" multiple size=\"3\">{node_opts}</select></div>\
+<div class=\"grid grid-cols-2 gap-2\">\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<select name=\"transport\" class=\"select select-bordered w-full\">\
+<option value=\"reality\">reality</option><option value=\"xhttp\">xhttp</option>\
+</select></div>\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<select name=\"strategy\" class=\"select select-bordered w-full\">{strategy_opts}</select></div>\
+</div>\
+<div class=\"grid grid-cols-2 gap-2\">\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<input name=\"user_port\" value=\"0\" class=\"input input-bordered w-full\"></div>\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<input name=\"transport_port\" value=\"0\" class=\"input input-bordered w-full\"></div>\
+</div>\
+<button class=\"btn btn-primary\">{}</button>\
+</form></div>",
+        t(lang, "chains.title"),
+        t(lang, "chains.create"),
+        t(lang, "chains.name"),
+        t(lang, "chains.nodes"),
+        t(lang, "chains.transport"),
+        t(lang, "chains.strategy"),
+        t(lang, "chains.entry_port"),
+        t(lang, "chains.transport_port"),
+        t(lang, "chains.create"),
+    )
+}
+
+fn sel_attr(v: &str, cur: &str) -> &'static str {
+    if v == cur { " selected" } else { "" }
+}
+
+async fn chains_page(State(st): State<AppState>, jar: CookieJar) -> Response {
+    authed(&st, &jar, Html({
+        let sf = load_store(&st);
+        let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+        layout(lang, &t(lang, "chains.title"), "chains", &chains_list_html(&sf, lang))
+    }))
+}
+
+async fn chains_create(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    body: axum::body::Bytes,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let fields: Vec<(String, String)> =
+        form_urlencoded::parse(&body).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    let get1 = |k: &str| fields.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
+    let name = get1("name").unwrap_or_default();
+    let node_ids: Vec<String> = fields
+        .iter()
+        .filter(|(kk, _)| kk == "nodes")
+        .map(|(_, v)| v.clone())
+        .collect();
+    let transport = get1("transport").unwrap_or_default();
+    let strategy = get1("strategy").unwrap_or_else(|| crate::model::STRATEGY_FALLBACK.into());
+    let user_port: i32 = get1("user_port").and_then(|p| p.trim().parse().ok()).unwrap_or(0);
+    let transport_port: i32 = get1("transport_port").and_then(|p| p.trim().parse().ok()).unwrap_or(0);
+
+    let mut sf = load_store(&st);
+    let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+    let body = match crate::chains::validate_chain_create(&name, &transport, crate::model::USER_PROTOCOL_VLESS_REALITY, &sf.chains, node_ids.len()) {
+        Err(e) => format!("<div class=\"alert alert-error\">{e}</div>{}", chains_list_html(&sf, lang)),
+        Ok(()) => {
+            let nodes: Vec<crate::model::ChainNode> = node_ids
+                .iter()
+                .filter_map(|id| sf.node_infos.iter().find(|n| &n.host.id == id))
+                .map(|n| crate::model::ChainNode {
+                    id: n.host.id.clone(),
+                    addr: n.host.addr.clone(),
+                    user: n.host.user.clone(),
+                    key_path: n.host.key_path.clone(),
+                    port: transport_port,
+                    ..Default::default()
+                })
+                .collect();
+            let mut chain = crate::model::Chain {
+                name: name.trim().to_string(),
+                nodes: List(nodes),
+                strategy: strategy.clone(),
+                transport: Some(transport.clone()),
+                user_protocol: Some(crate::model::USER_PROTOCOL_VLESS_REALITY.into()),
+                user_entry_port: user_port,
+                ..Default::default()
+            };
+            crate::chains::ensure_chain_material(&mut chain);
+            sf.chains.0.push(chain);
+            match save_store(&st, &sf) {
+                Ok(()) => format!(
+                    "<div class=\"alert alert-success\">{}</div>{}",
+                    t(lang, "chains.created"),
+                    chains_list_html(&load_store(&st), lang)
+                ),
+                Err(e) => format!("<div class=\"alert alert-error\">{e}</div>{}", chains_list_html(&sf, lang)),
+            }
+        }
+    };
+    Html(layout(lang, &t(lang, "chains.title"), "chains", &body)).into_response()
+}
+
+async fn chain_detail(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(name): AxPath<String>,
+) -> Response {
+    authed(&st, &jar, Html({
+        let sf = load_store(&st);
+        let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+        let body = match sf.chains.iter().find(|c| c.name == name) {
+            None => format!("<div class=\"alert alert-error\">chain {name}: not found</div>"),
+            Some(c) => {
+                // п.7: плоский список inbound/outbound
+                let topo = crate::chains::chain_topology(c);
+                let mut topo_rows = String::new();
+                for (node, kind, tag, proto) in topo.iter() {
+                    topo_rows.push_str(&format!(
+                        "<tr><td>{}</td><td><span class=\"badge badge-sm\">{}</span></td><td>{}</td><td>{}</td></tr>",
+                        node, kind, tag, proto
+                    ));
+                }
+                let topo_table = if topo.is_empty() {
+                    "—".to_string()
+                } else {
+                    format!(
+                        "<table class=\"table table-sm\"><thead><tr><th>{}</th><th>{}</th><th>tag</th><th>{}</th></tr></thead><tbody>{topo_rows}</tbody></table>",
+                        t(lang, "chains.nodes"),
+                        t(lang, "chains.kind"),
+                        t(lang, "users.protocols"),
+                    )
+                };
+                // юзеры цепи (чекбоксы)
+                let mut user_rows = String::new();
+                for u in sf.users.iter() {
+                    let has_vless = !crate::model::s(&u.vless_uuid).is_empty();
+                    let checked = if u.chain_names.iter().any(|cn| cn == &name) { " checked" } else { "" };
+                    let state_cls = if has_vless { "" } else { " disabled" };
+                    user_rows.push_str(&format!(
+                        "<label class=\"label cursor-pointer\"><span class=\"label-text\">{} {}</span>\
+<input type=\"checkbox\" name=\"users\" value=\"{}\" class=\"checkbox\"{state_cls}{checked}></label>",
+                        u.name,
+                        if has_vless { "" } else { "(нет vless-кредов)" },
+                        u.id,
+                    ));
+                }
+                format!(
+                    "<h1 class=\"text-2xl mb-2\">{name}</h1>\
+<p class=\"mb-4 opacity-70\">{} · {} {}</p>\
+<h2 class=\"text-lg mt-4 mb-2\">{}</h2>{topo_table}\
+<h2 class=\"text-lg mt-4 mb-2\">{}</h2>\
+<form method=\"post\" action=\"/ui/chains/{name}/users\">{user_rows}\
+<button class=\"btn btn-sm mt-2\">{}</button></form>\
+<div class=\"flex gap-2 mt-6\">\
+<form method=\"post\" action=\"/ui/chains/{name}/deploy\">\
+<button class=\"btn btn-primary\">{}</button></form>\
+<form method=\"post\" action=\"/ui/chains/{name}/delete\">\
+<button class=\"btn btn-error\">{}</button></form>\
+</div>",
+                    c.transport.as_deref().unwrap_or("—"),
+                    t(lang, "chains.strategy"),
+                    c.strategy,
+                    t(lang, "chains.topology"),
+                    t(lang, "chains.users"),
+                    t(lang, "common.save"),
+                    t(lang, "chains.deploy"),
+                    t(lang, "chains.delete"),
+                )
+            }
+        };
+        layout(lang, &t(lang, "chains.detail"), "chains", &body)
+    }))
+}
+
+async fn chain_users_set(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(name): AxPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let selected: Vec<String> = form_urlencoded::parse(&body)
+        .filter(|(k, _)| k == "users")
+        .map(|(_, v)| v.into_owned())
+        .collect();
+    let mut sf = load_store(&st);
+    crate::chains::assign_chain_users(&mut sf, &name, &selected);
+    let _ = save_store(&st, &sf);
+    Redirect::to(&format!("/ui/chains/{name}")).into_response()
+}
+
+async fn chain_delete(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(name): AxPath<String>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let mut sf = load_store(&st);
+    sf.chains.0.retain(|c| c.name != name);
+    // имя цепи уходит из юзеров (доступ закрывается)
+    crate::chains::assign_chain_users(&mut sf, &name, &[]);
+    let _ = save_store(&st, &sf);
+    Redirect::to("/ui/chains").into_response()
+}
+
+/// Деплой цепи: для каждой ноды render_chain_node → push_config
+/// (backup → upload → check → restart → probe). Стоп на первом фейле,
+/// отчёт по нодам (правило #6).
+async fn chain_deploy(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    AxPath(name): AxPath<String>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let sf = Arc::new(Mutex::new(load_store(&st)));
+    let lang = normalize(&sf.lock().unwrap().settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+
+    let deploy_result: Result<Vec<String>, String> = async {
+        let (chain, users) = {
+            let sf = sf.lock().unwrap();
+            let chain = sf
+                .chains
+                .iter()
+                .find(|c| c.name == name)
+                .cloned()
+                .ok_or_else(|| format!("chain {name}: not found"))?;
+            let users = crate::chains::chain_users(&sf, &name)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            Ok::<_, String>((chain, users))
+        }?;
+        let keys = sf
+            .lock()
+            .unwrap()
+            .settings
+            .as_ref()
+            .map(|s| s.ssh_keys.clone())
+            .unwrap_or_default();
+        let gate_sf = sf.clone();
+        let mut report = Vec::new();
+        let transport = chain.transport.clone().unwrap_or_default();
+        for (i, node) in chain.nodes.0.iter().enumerate() {
+            let cred = crate::ssh::resolve_credential(&node.key_path, &keys)
+                .map_err(|e| format!("node {}: {e}", node.id))?;
+            let mut client = crate::ssh::SshClient::connect(
+                &node.addr,
+                &node.user,
+                &cred,
+                Box::new(crate::ssh::StoreGate { store: gate_sf.clone() }),
+            )
+            .await
+            .map_err(|e| format!("node {}: {e}", node.id))?;
+            // п.7: users[] — юзеры цепи (entry); transports без юзеров
+            let cfg = crate::chains::render_chain_node(
+                &chain.name,
+                &chain.nodes.0,
+                i,
+                &transport,
+                Some(&users.iter().collect::<Vec<_>>()),
+                chain.user_entry_port,
+            )
+            .map_err(|e| format!("node {}: render: {e}", node.id))?;
+            let content = serde_json::to_string_pretty(&cfg)
+                .map_err(|e| format!("node {}: {e}", node.id))?;
+            crate::applier::push_config(&mut client, &content, false)
+                .await
+                .map_err(|e| format!("node {}: {e}", node.id))?;
+            client.close().await;
+            report.push(format!("{} ({}): ок", node.id, node.addr));
+        }
+        Ok(report)
+    }
+    .await;
+
+    let body = match deploy_result {
+        Ok(steps) => {
+            let list: String = steps.iter().map(|s| format!("<li>{s}</li>")).collect();
+            format!(
+                "<div class=\"alert alert-success\">{}: {} {}</div>\
+<ul class=\"list-disc ml-6\">{list}</ul><a class=\"btn\" href=\"/ui/chains/{name}\">← {}</a>",
+                t(lang, "chains.deployed"),
+                steps.len(),
+                t(lang, "chains.nodes"),
+                t(lang, "chains.detail"),
+            )
+        }
+        Err(e) => format!(
+            "<div class=\"alert alert-error\">{e}</div><a class=\"btn\" href=\"/ui/chains/{name}\">← {}</a>",
+            t(lang, "chains.detail"),
+        ),
+    };
+    Html(layout(lang, &t(lang, "chains.deploy"), "chains", &body)).into_response()
 }
 
 // ─── Settings (шаг 8 срез 2): язык, SNI, бот ────────────────────────────────
