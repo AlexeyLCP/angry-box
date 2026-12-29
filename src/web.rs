@@ -1249,6 +1249,7 @@ async fn node_subs_push(
 
 /// Кнопка «Применить merged-конфиг из стора» (Go: ApplyMergedNode): нода
 /// приводится к состоянию стора — инбаунды NodeInfo + юзеры с кредами.
+/// Ядро в apply_merged_core — его же зовёт бот-команда /apply.
 async fn node_apply_merged(
     State(st): State<AppState>,
     jar: CookieJar,
@@ -1260,97 +1261,110 @@ async fn node_apply_merged(
     let sf = Arc::new(Mutex::new(load_store(&st)));
     let lang = normalize(&sf.lock().unwrap().settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
     let result: Result<Vec<String>, String> = async {
-        let node = sf
-            .lock()
-            .unwrap()
-            .node_infos
-            .iter()
-            .find(|n| n.host.id == id)
-            .cloned()
-            .ok_or("node not found")?;
-        let (mut client, use_sudo, _node) = node_op_connect(&sf, &id).await?;
-        let users: Vec<crate::model::User> = sf.lock().unwrap().users.0.clone();
-        // mtproxy node-level юзеры из стора (Go ListMTProxyUsersForNode):
-        // (name, secret_hex, fakeTLS-домен)
-        let mtproxy_users: Vec<(String, String, String)> = {
-            let g = sf.lock().unwrap();
-            crate::usersvc::list_mtproxy_users_for_node(&g, &id)
-                .into_iter()
-                .map(|u| {
-                    (
-                        u.name.clone(),
-                        crate::model::s(&u.mtproxy_secret).to_string(),
-                        crate::model::s(&u.mtproxy_domain).to_string(),
-                    )
-                })
-                .collect()
-        };
-        let cfg = crate::singbox::generate_merged_node(
-            &node,
-            &users,
-            &mtproxy_users,
-            &crate::singbox::RoutingPlan::default(),
-            "",
-        )?;
-        let content = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-        let n_in = node.inbounds.len();
-
-        // AWG-инбаунды 1.5/2 → kernel awg-quick .conf (TUN-overlay уже в
-        // sing-box cfg). v3 — userspace endpoint в sing-box конфиге: kernel
-        // conf не нужен.
-        let node_ip = crate::chains::extract_host(&node.host.addr);
-        let mut awg_files = Vec::new();
-        for ib in node
-            .inbounds
-            .iter()
-            .filter(|ib| ib.protocol == "awg" && ib.effective_awg_version() != "3")
-        {
-            let mut ibc = ib.clone();
-            crate::awg::ensure_inbound_awg_material(&mut ibc)?;
-            let awg_users: Vec<&crate::model::User> = users
-                .iter()
-                .filter(|u| u.protocols.iter().any(|p| p == "awg"))
-                .collect();
-            let content = crate::awg::inbound_server_conf(&ibc, &node_ip, &awg_users, "awg0", crate::singbox::TUN_INTERFACE_NAME)?;
-            awg_files.push(crate::applier::AwgConfFile {
-                path: format!("{}/awg0.conf", crate::applier::AWG_CONF_DIR),
-                service: "awg-quick@awg0".into(),
-                content,
-            });
-        }
-        // материалы сохраняются в стор (Rule 5: ключи не перегенерируются)
-        {
-            let mut sf = sf.lock().unwrap();
-            let n = sf.node_infos.iter_mut().find(|n| n.host.id == id);
-            if let Some(n) = n {
-                for ib in n.inbounds.0.iter_mut().filter(|ib| ib.protocol == "awg") {
-                    crate::awg::ensure_inbound_awg_material(ib)?;
-                }
-            }
-            let _ = crate::store::write_store_file(&st.store_path, &sf);
-        }
-        // Свежая нода: AmneziaWG ставится до пуша (skip если capable).
-        let awg_msg = if awg_files.is_empty() {
-            String::new()
-        } else {
-            crate::awg_install::ensure_awg_module(&mut client, use_sudo)
-                .await
-                .map_err(|e| e.to_string())?
-        };
-        let msg = if awg_files.is_empty() {
-            crate::applier::push_config(&mut client, &content, use_sudo)
-                .await
-                .map_err(|e| e.to_string())?
-        } else {
-            crate::applier::push_config_with_awg(&mut client, &content, &awg_files, use_sudo)
-                .await
-                .map_err(|e| e.to_string())?
-        };
-        client.close().await;
-        Ok(vec![format!("inbounds: {n_in}; awg confs: {}; {}{}", awg_files.len(), msg, if awg_msg.is_empty() { String::new() } else { format!("; {awg_msg}") })])
+        Ok(vec![apply_merged_core(&st.store_path, &id).await?])
     }
     .await;
     node_op_result_page(&lang, &id, &t(lang, "node.apply_merged"), result)
+}
+
+/// Ядро apply-merged (UI-кнопка и бот-команда /apply): нода → merged-конфиг
+/// (инбаунды NodeInfo + юзеры с кредами + mtproxy node-level) + kernel AWG
+/// confs (1.5/2) + AmneziaWG на свежей ноде. Rule 5 материал персистится в
+/// стор до пуша.
+pub async fn apply_merged_core(
+    store_path: &std::path::Path,
+    node_id: &str,
+) -> Result<String, String> {
+    let (sfd, _) = crate::store::read_store_typed(store_path).map_err(|e| e.to_string())?;
+    let sf = Arc::new(Mutex::new(sfd));
+    let node = sf
+        .lock()
+        .unwrap()
+        .node_infos
+        .iter()
+        .find(|n| n.host.id == node_id)
+        .cloned()
+        .ok_or_else(|| format!("node {node_id}: not found"))?;
+    let (mut client, use_sudo, _node) = node_op_connect(&sf, node_id).await?;
+    let users: Vec<crate::model::User> = sf.lock().unwrap().users.0.clone();
+    // mtproxy node-level юзеры из стора (Go ListMTProxyUsersForNode):
+    // (name, secret_hex, fakeTLS-домен)
+    let mtproxy_users: Vec<(String, String, String)> = {
+        let g = sf.lock().unwrap();
+        crate::usersvc::list_mtproxy_users_for_node(&g, node_id)
+            .into_iter()
+            .map(|u| {
+                (
+                    u.name.clone(),
+                    crate::model::s(&u.mtproxy_secret).to_string(),
+                    crate::model::s(&u.mtproxy_domain).to_string(),
+                )
+            })
+            .collect()
+    };
+    let cfg = crate::singbox::generate_merged_node(
+        &node,
+        &users,
+        &mtproxy_users,
+        &crate::singbox::RoutingPlan::default(),
+        "",
+    )?;
+    let content = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    let n_in = node.inbounds.len();
+
+    // AWG-инбаунды 1.5/2 → kernel awg-quick .conf (TUN-overlay уже в
+    // sing-box cfg). v3 — userspace endpoint в sing-box конфиге: kernel
+    // conf не нужен.
+    let node_ip = crate::chains::extract_host(&node.host.addr);
+    let mut awg_files = Vec::new();
+    for ib in node
+        .inbounds
+        .iter()
+        .filter(|ib| ib.protocol == "awg" && ib.effective_awg_version() != "3")
+    {
+        let mut ibc = ib.clone();
+        crate::awg::ensure_inbound_awg_material(&mut ibc)?;
+        let awg_users: Vec<&crate::model::User> = users
+            .iter()
+            .filter(|u| u.protocols.iter().any(|p| p == "awg"))
+            .collect();
+        let content = crate::awg::inbound_server_conf(&ibc, &node_ip, &awg_users, "awg0", crate::singbox::TUN_INTERFACE_NAME)?;
+        awg_files.push(crate::applier::AwgConfFile {
+            path: format!("{}/awg0.conf", crate::applier::AWG_CONF_DIR),
+            service: "awg-quick@awg0".into(),
+            content,
+        });
+    }
+    // материалы сохраняются в стор (Rule 5: ключи не перегенерируются)
+    {
+        let mut sf = sf.lock().unwrap();
+        let n = sf.node_infos.iter_mut().find(|n| n.host.id == node_id);
+        if let Some(n) = n {
+            for ib in n.inbounds.0.iter_mut().filter(|ib| ib.protocol == "awg") {
+                crate::awg::ensure_inbound_awg_material(ib)?;
+            }
+        }
+        let _ = crate::store::write_store_file(store_path, &sf);
+    }
+    // Свежая нода: AmneziaWG ставится до пуша (skip если capable).
+    let awg_msg = if awg_files.is_empty() {
+        String::new()
+    } else {
+        crate::awg_install::ensure_awg_module(&mut client, use_sudo)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    let msg = if awg_files.is_empty() {
+        crate::applier::push_config(&mut client, &content, use_sudo)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        crate::applier::push_config_with_awg(&mut client, &content, &awg_files, use_sudo)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    client.close().await;
+    Ok(format!("inbounds: {n_in}; awg confs: {}; {}{}", awg_files.len(), msg, if awg_msg.is_empty() { String::new() } else { format!("; {awg_msg}") }))
 }
 
 /// Кнопка «Заменить» (запрос владельца v2): сохранить настройки панели →/// остановить чужую → наш sing-box → конфиг из импорта; фейл → панель

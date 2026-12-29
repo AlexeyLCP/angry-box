@@ -14,6 +14,7 @@
 
 use crate::i18n::{normalize, t, Lang};
 use crate::model::{s, StoreFile, TelegramBotConfig, User};
+use crate::ssh::Prober;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -65,15 +66,24 @@ fn fmt_human(d: OffsetDateTime) -> String {
 
 /// Sprintf-подобная подстановка: каждый %s/%d/%q заменяется очередным
 /// аргументом (%q получает уже закавыченный аргумент). Плейсхолдеры в Go-
-/// строках i18n ("%d", "%s") подставляются по порядку.
+/// строках i18n ("%d", "%s") подставляются по порядку. Только Go-спецификаторы
+/// (s/d/q) съедают аргумент — % внутри ДАННЫХ (например «df: 25%») не ломает
+/// подстановку (live-баг: диск с % съедал все следующие плейсхолдеры).
 pub fn fmt_go(template: &str, args: &[&str]) -> String {
     let mut out = template.to_string();
-    for a in args {
-        if let Some(pos) = out.find('%') {
-            let end = (pos + 2).min(out.len());
-            if out.as_bytes()[pos] == b'%' {
-                out.replace_range(pos..end, a);
-            }
+    let mut arg_i = 0usize;
+    let mut scan = 0usize;
+    while let Some(p) = out[scan..].find('%') {
+        let abs = scan + p;
+        let spec = out.as_bytes().get(abs + 1).copied();
+        let is_spec = matches!(spec, Some(b's') | Some(b'd') | Some(b'q'));
+        if is_spec && arg_i < args.len() {
+            let arg = args[arg_i];
+            out.replace_range(abs..abs + 2, arg);
+            arg_i += 1;
+            scan = abs + arg.len();
+        } else {
+            scan = abs + 1;
         }
     }
     out
@@ -179,7 +189,7 @@ fn bind_record_fail(from: i64) {
 // ─── Разбор команд (Go: handleMessage) ──────────────────────────────────────
 
 /// Ядро роутинга: текст → ответ. None = молчание (пустое сообщение).
-fn handle_text(st: &BotState, from: i64, _chat: i64, text: &str) -> Option<String> {
+async fn handle_text(st: &BotState, from: i64, _chat: i64, text: &str) -> Option<String> {
     let fields: Vec<&str> = text.split_whitespace().collect();
     let cmd = fields.first()?.to_lowercase();
     let arg = if fields.len() > 1 { fields[1..].join(" ") } else { String::new() };
@@ -194,6 +204,16 @@ fn handle_text(st: &BotState, from: i64, _chat: i64, text: &str) -> Option<Strin
         "/nodes" if admin => Some(nodes_report(st, &sf)),
         "/users" if admin => Some(users_report(st, &sf)),
         "/link" if admin => Some(handle_link(st, &sf, &arg)),
+        // Управление нодами (аналог 3x-ui-бота): панель = центр мозга,
+        // операции ходят по SSH (закон п.2).
+        "/server" if admin => Some(server_report(st, &sf, &arg).await),
+        "/restart" if admin => Some(node_restart_cmd(st, &sf, &arg).await),
+        "/apply" if admin => Some(node_apply_cmd(st, &arg).await),
+        // Управление подписками/доступом.
+        "/user" if admin => Some(user_card(st, &sf, &arg)),
+        "/extend" if admin => Some(user_extend(st, &sf, &arg)),
+        "/disable" if admin => Some(user_set_active(st, &sf, &arg, false)),
+        "/enable" if admin => Some(user_set_active(st, &sf, &arg, true)),
         _ => Some(t(lang, "Bot help").to_string()),
     }
 }
@@ -304,6 +324,260 @@ fn user_by_telegram(sf: &StoreFile, id: i64) -> Option<&User> {
     sf.users.iter().find(|u| u.telegram_id == Some(id))
 }
 
+// ─── Управление нодами (аналог 3x-ui/Marzban-ботов) ──────────────────────────
+
+/// Поиск ноды ботом: по id или по адресу (префикс).
+fn node_by_arg<'a>(sf: &'a StoreFile, arg: &str) -> Option<&'a crate::model::NodeInfo> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return None;
+    }
+    sf.node_infos
+        .iter()
+        .find(|n| n.host.id == arg || n.host.addr.starts_with(arg))
+}
+
+async fn bot_connect_node(sf: &StoreFile, node_id: &str) -> Result<(crate::ssh::SshClient, bool), String> {
+    let n = sf
+        .node_infos
+        .iter()
+        .find(|n| n.host.id == node_id)
+        .ok_or_else(|| "node not found".to_string())?;
+    let keys = sf
+        .settings
+        .as_ref()
+        .map(|st| st.ssh_keys.clone())
+        .unwrap_or_default();
+    let cred = crate::ssh::resolve_credential(&n.host.key_path, &keys).map_err(|e| e.to_string())?;
+    let client = crate::ssh::SshClient::connect(
+        &n.host.addr,
+        &n.host.user,
+        &cred,
+        Box::new(crate::ssh::StoreGate {
+            store: Arc::new(Mutex::new(sf.clone())),
+        }),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok((client, n.use_sudo))
+}
+
+/// /server <node>: живой статус сервера (3x-ui signature: CPU/RAM/диск/
+/// аптайм + наши сервисы). Панель сама ходит по SSH — на ноду ничего не
+/// ставится (закон п.2).
+async fn server_report(st: &BotState, sf: &StoreFile, arg: &str) -> String {
+    let lang = st.lang(sf);
+    let Some(n) = node_by_arg(sf, arg) else {
+        return t(lang, "Bot server usage").to_string();
+    };
+    let (mut client, use_sudo) = match bot_connect_node(sf, &n.host.id).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let d = Duration::from_secs(30);
+    let q = |cmd: &str| crate::inspect::sudo_bash(use_sudo, cmd);
+    let (uptime, _, _) = client.probe(&q("uptime -p 2>/dev/null || uptime"), d).await.unwrap_or_default();
+    let (load, _, _) = client.probe(&q("cat /proc/loadavg 2>/dev/null"), d).await.unwrap_or_default();
+    let (ram, _, _) = client
+        .probe(&q("free -m 2>/dev/null | awk '/Mem:/{print $3\"/\"$2\" MB\"}'"), d)
+        .await
+        .unwrap_or_default();
+    let (disk, _, _) = client
+        .probe(&q("df -h / 2>/dev/null | awk 'NR==2{print $3\"/\"$2\" (\"$5\")\"}'"), d)
+        .await
+        .unwrap_or_default();
+    let (sb, _, _) = client.probe(&q("systemctl is-active sing-box 2>/dev/null"), d).await.unwrap_or_default();
+    let (awg, _, _) = client
+        .probe(&q("systemctl is-active awg-quick@awg0 2>/dev/null"), d)
+        .await
+        .unwrap_or_default();
+    client.close().await;
+    let load3 = load
+        .split_whitespace()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let load_s = if load3.is_empty() { "—".to_string() } else { load3 };
+    let ram_s = if ram.trim().is_empty() { "—".to_string() } else { ram.trim().to_string() };
+    let disk_s = if disk.trim().is_empty() { "—".to_string() } else { disk.trim().to_string() };
+    fmt_go(
+        t(lang, "Bot server report"),
+        &[
+            &n.host.id,
+            uptime.trim(),
+            load_s.as_str(),
+            ram_s.as_str(),
+            disk_s.as_str(),
+            sb.trim(),
+            awg.trim(),
+        ],
+    )
+}
+
+/// /restart <node>: рестарт sing-box (+ awg-quick@awg0, если жив) с
+/// верификацией. Правило #6: отчёт что именно перезапущено.
+async fn node_restart_cmd(st: &BotState, sf: &StoreFile, arg: &str) -> String {
+    let lang = st.lang(sf);
+    let Some(n) = node_by_arg(sf, arg) else {
+        return t(lang, "Bot server usage").to_string();
+    };
+    let (mut client, use_sudo) = match bot_connect_node(sf, &n.host.id).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let d = Duration::from_secs(60);
+    let q = |cmd: &str| crate::inspect::sudo_bash(use_sudo, cmd);
+    let (awg_before, _, _) = client
+        .probe(&q("systemctl is-active awg-quick@awg0 2>/dev/null"), d)
+        .await
+        .unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    let _ = client
+        .probe(&q("systemctl restart sing-box && sleep 2 && systemctl is-active sing-box"), d)
+        .await;
+    let (sb, _, _) = client.probe(&q("systemctl is-active sing-box 2>/dev/null"), d).await.unwrap_or_default();
+    parts.push(format!("sing-box: {}", sb.trim()));
+    if awg_before.trim() == "active" {
+        let _ = client
+            .probe(&q("systemctl restart awg-quick@awg0 && sleep 2 && systemctl is-active awg-quick@awg0"), d)
+            .await;
+        let (awg, _, _) = client.probe(&q("systemctl is-active awg-quick@awg0 2>/dev/null"), d).await.unwrap_or_default();
+        parts.push(format!("awg0: {}", awg.trim()));
+    }
+    client.close().await;
+    fmt_go(
+        t(lang, "Bot restart report"),
+        &[&n.host.id, &parts.join(" | ")],
+    )
+}
+
+/// /apply <node>: применить merged-конфиг из стора (= кнопка UI apply-merged).
+async fn node_apply_cmd(st: &BotState, arg: &str) -> String {
+    let sf = st.load();
+    let lang = st.lang(&sf);
+    let Some(n) = node_by_arg(&sf, arg) else {
+        return t(lang, "Bot server usage").to_string();
+    };
+    match crate::web::apply_merged_core(&st.store_path, &n.host.id).await {
+        Ok(msg) => fmt_go(t(lang, "Bot apply ok"), &[&n.host.id, &msg]),
+        Err(e) => fmt_go(t(lang, "Bot apply fail"), &[&n.host.id, &e]),
+    }
+}
+
+// ─── Управление подписками/доступом ──────────────────────────────────────────
+
+/// Поиск юзера ботом: по id или имени (как /link).
+fn user_by_arg<'a>(sf: &'a StoreFile, arg: &str) -> Option<&'a User> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return None;
+    }
+    sf.users
+        .iter()
+        .find(|u| u.id.eq_ignore_ascii_case(arg) || u.name.eq_ignore_ascii_case(arg))
+}
+
+/// /user <name>: карточка юзера + ссылка подписки (токен минтится, Rule 5).
+fn user_card(st: &BotState, sf: &StoreFile, arg: &str) -> String {
+    let lang = st.lang(sf);
+    let Some(u) = user_by_arg(sf, arg) else {
+        return fmt_go(t(lang, "Bot user not found"), &[&format!("{arg:?}")]);
+    };
+    let mut sf = sf.clone();
+    let idx = sf.users.iter().position(|x| x.id == u.id).unwrap();
+    if s(&sf.users[idx].subscription_token).is_empty() {
+        sf.users[idx].subscription_token = Some(crate::usersvc::mint_subscription_token());
+        st.save(&sf);
+    }
+    let token = s(&sf.users[idx].subscription_token);
+    let sub_lines: Vec<String> = st
+        .load()
+        .node_infos
+        .iter()
+        .filter(|n| !s(&n.tls_domain).is_empty() && n.utility_installed(crate::model::UTILITY_CADDY))
+        .map(|n| format!("https://{}/sub/{}", s(&n.tls_domain), token))
+        .collect();
+    let mut lines = vec![format!("👤 {}", u.name), user_status_text(&sf.users[idx], lang)];
+    lines.push(format!(
+        "{}: {}",
+        t(lang, "users.protocols"),
+        if sf.users[idx].protocols.is_empty() { "—".to_string() } else { sf.users[idx].protocols.join(", ") }
+    ));
+    if !sf.users[idx].chain_names.is_empty() {
+        lines.push(format!("chains: {}", sf.users[idx].chain_names.join(", ")));
+    }
+    if !sf.users[idx].mtproxy_nodes.is_empty() {
+        lines.push(format!("mtproxy: {} нод", sf.users[idx].mtproxy_nodes.len()));
+    }
+    if sub_lines.is_empty() {
+        lines.push(t(lang, "Bot config no nodes").to_string());
+    } else {
+        lines.push(t(lang, "Bot config links").to_string());
+        lines.extend(sub_lines);
+    }
+    lines.join("\n")
+}
+
+/// /extend <name> <days>: продлить срок (от max(now, expires_at)); Rule 5 —
+/// только явно, аудит пишется.
+fn user_extend(st: &BotState, sf: &StoreFile, arg: &str) -> String {
+    let lang = st.lang(sf);
+    let mut parts = arg.split_whitespace();
+    let name = parts.next().unwrap_or_default();
+    let days: i64 = match parts.next().and_then(|d| d.parse().ok()) {
+        Some(d) if d > 0 => d,
+        _ => return t(lang, "Bot extend usage").to_string(),
+    };
+    let mut sf = sf.clone();
+    let Some(idx) = sf
+        .users
+        .iter()
+        .position(|u| u.id.eq_ignore_ascii_case(name) || u.name.eq_ignore_ascii_case(name))
+    else {
+        return fmt_go(t(lang, "Bot user not found"), &[&format!("{name:?}")]);
+    };
+    let now = now_unix();
+    let cur = parse_ts(&sf.users[idx].expires_at)
+        .map(|t| t.unix_timestamp())
+        .unwrap_or(now);
+    let base = cur.max(now);
+    let new_ts = base + days * 86_400;
+    let new_rfc = OffsetDateTime::from_unix_timestamp(new_ts)
+        .unwrap_or(OffsetDateTime::now_utc())
+        .format(&Rfc3339)
+        .unwrap_or_default();
+    if s(&sf.users[idx].expire_strategy).is_empty() {
+        sf.users[idx].expire_strategy = Some("fixed".into());
+    }
+    sf.users[idx].expires_at = Some(new_rfc.clone());
+    let (uid, uname) = (sf.users[idx].id.clone(), sf.users[idx].name.clone());
+    write_audit(&mut sf, "bot-extend", &uid, &format!(r#"{{"days":{days},"until":"{new_rfc}"}}"#));
+    st.save(&sf);
+    fmt_go(t(lang, "Bot extend ok"), &[&uname, &days.to_string(), &new_rfc])
+}/// /disable <name> / /enable <name>: доступ закрыть/открыть (Rule 5:
+/// явное действие оператора, аудит).
+fn user_set_active(st: &BotState, sf: &StoreFile, arg: &str, active: bool) -> String {
+    let lang = st.lang(sf);
+    let mut sf = sf.clone();
+    let Some(idx) = sf
+        .users
+        .iter()
+        .position(|u| u.id.eq_ignore_ascii_case(arg.trim()) || u.name.eq_ignore_ascii_case(arg.trim()))
+    else {
+        return fmt_go(t(lang, "Bot user not found"), &[&format!("{arg:?}")]);
+    };
+    let already = sf.users[idx].active == active;
+    let (uid, uname) = (sf.users[idx].id.clone(), sf.users[idx].name.clone());
+    if !already {
+        sf.users[idx].active = active;
+        let action = if active { "bot-enable" } else { "bot-disable" };
+        write_audit(&mut sf, action, &uid, r#"{}"#);
+        st.save(&sf);
+    }
+    let key = if active { "Bot enable ok" } else { "Bot disable ok" };
+    fmt_go(t(lang, key), &[&uname])
+}
+
 // ─── Отчёты ─────────────────────────────────────────────────────────────────
 
 fn user_online(u: &User, now: i64) -> bool {
@@ -348,7 +622,21 @@ fn nodes_report(st: &BotState, sf: &StoreFile) -> String {
                 d if !d.is_empty() => format!(" [{d}]"),
                 _ => String::new(),
             };
-            format!(" {} {}{} — {} inbounds", n.host.id, n.host.addr, mark, n.inbounds.len())
+            let util = |name: &str| -> String {
+                crate::model::find_utility(&n.utilities, name)
+                    .filter(|u| u.installed)
+                    .and_then(|u| u.version.clone())
+                    .unwrap_or_else(|| "—".into())
+            };
+            format!(
+                " {} {}{} — {} inbounds, sing-box {}, caddy {}",
+                n.host.id,
+                n.host.addr,
+                mark,
+                n.inbounds.len(),
+                util("singbox"),
+                util("caddy"),
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -546,7 +834,7 @@ pub async fn run(st: Arc<BotState>) {    let token = s(&st.cfg.token).trim().to_
             let chat = msg.chat.id.0;
             let from_id = from.id.0 as i64;
             let text = msg.text().unwrap_or_default().trim().to_string();
-            if let Some(reply) = handle_text(&st, from_id, chat, &text) {
+            if let Some(reply) = handle_text(&st, from_id, chat, &text).await {
                 let _ = bot.send_message(ChatId(chat), reply).await;
             }
             respond(())
@@ -597,6 +885,12 @@ mod tests {
         assert_eq!(fmt_go("a %s b %s c", &["1", "2"]), "a 1 b 2 c");
         assert_eq!(fmt_go("id %d", &["42"]), "id 42");
         assert_eq!(fmt_go("no args", &[]), "no args");
+        // % внутри ДАННЫХ не съедает плейсхолдеры (live-баг: df «25%»)
+        assert_eq!(
+            fmt_go("RAM: %s диск: %s awg: %s", &["512", "25%", "active"]),
+            "RAM: 512 диск: 25% awg: active"
+        );
+        assert_eq!(fmt_go("100% ok %s", &["x"]), "100% ok x");
     }
 
     #[test]
@@ -753,18 +1047,131 @@ mod tests {
         assert_eq!(st.load().users[0].telegram_id, None);
     }
 
-    #[test]
-    fn admin_gated_commands() {
+    #[tokio::test]
+    async fn bot_subscription_management() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir);
+        st.cfg.admin_ids = List(vec![1]);
+        let mut sf = StoreFile::new();
+        sf.users.0.push(User {
+            id: "u1".into(),
+            name: "alice".into(),
+            active: true,
+            ..Default::default()
+        });
+        st.save(&sf);
+
+        // /user: карточка + минт токена подписки (Rule 5)
+        let reply = handle_text(&st, 1, 1, "/user alice").await.unwrap();
+        assert!(reply.contains("alice"), "карточка юзера");
+        assert!(reply.contains("не найден") == false);
+        let tok = st.load().users[0].subscription_token.clone();
+        let tok = s(&tok);
+        assert!(!tok.is_empty(), "токен подписки выдан");
+        // повтор — тот же токен (Rule 5)
+        let _ = handle_text(&st, 1, 1, "/user alice").await;
+        assert_eq!(s(&st.load().users[0].subscription_token), tok);
+
+        // /extend: 30 дней от now
+        let before = now_unix();
+        let reply = handle_text(&st, 1, 1, "/extend alice 30").await.unwrap();
+        assert!(reply.contains("30") && reply.contains("alice"), "{reply}");
+        let exp = parse_ts(&st.load().users[0].expires_at).unwrap().unix_timestamp();
+        assert!((exp - (before + 30 * 86_400)).abs() < 120, "expires = now+30d");
+        // /extend без дней → usage
+        assert!(handle_text(&st, 1, 1, "/extend alice").await.unwrap().contains("extend"));
+
+        // /disable → active=false; /enable → true; аудиты записаны
+        let _ = handle_text(&st, 1, 1, "/disable alice").await;
+        assert!(!st.load().users[0].active);
+        let _ = handle_text(&st, 1, 1, "/enable alice").await;
+        assert!(st.load().users[0].active);
+        let sf = st.load();
+        let actions: Vec<&str> = sf.audit_logs.iter().map(|a| a.action.as_str()).collect();
+        assert!(actions.contains(&"bot-extend") && actions.contains(&"bot-disable") && actions.contains(&"bot-enable"));
+
+        // не-админ: /user не выполняется → help
+        let dir2 = tempfile::tempdir().unwrap();
+        let st2 = state(&dir2);
+        let reply = handle_text(&st2, 1, 1, "/user alice").await;
+        assert_eq!(reply, Some(t(RU, "Bot help").to_string()));
+    }
+
+    #[tokio::test]
+    async fn bot_node_commands_usage_and_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir);
+        st.cfg.admin_ids = List(vec![1]);
+        let mut sf = StoreFile::new();
+        sf.node_infos.0.push(crate::model::NodeInfo {
+            host: crate::model::Host { id: "n1".into(), addr: "1.2.3.4:22".into(), ..Default::default() },
+            ..Default::default()
+        });
+        st.save(&sf);
+        // без аргумента → usage
+        assert!(handle_text(&st, 1, 1, "/server").await.unwrap().contains("нода"));
+        assert!(handle_text(&st, 1, 1, "/restart").await.unwrap().contains("нода"));
+        assert!(handle_text(&st, 1, 1, "/apply").await.unwrap().contains("нода"));
+        // /apply на несуществующую ноду → ошибка ядра (не found → loud)
+        let reply = handle_text(&st, 1, 1, "/apply n1").await.unwrap();
+        assert!(reply.contains("n1"), "apply-отчёт с нодой: {reply}");
+        // lookup по адресу: /server 1.2.3.4 → SSH не пройдет (фейк-адрес),
+        // но lookup найдёт ноду → отчёт с id
+        // (реальный SSH-прогон на n1 — в live-тестах)
+    }
+
+    /// LIVE: бот-команды нод (/server, /restart, /apply) на реальной ноде.
+    /// cargo test bot::tests::live_bot_node_commands -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live_bot_node_commands() {
+        let store_path = match std::env::var("ANGRY_LIVE_STORE") {
+            Ok(p) if !p.is_empty() => PathBuf::from(p),
+            _ => {
+                eprintln!("SKIP: ANGRY_LIVE_STORE не задан");
+                return;
+            }
+        };
+        let st = BotState {
+            store_path,
+            write_lock: Arc::new(Mutex::new(())),
+            cfg: TelegramBotConfig::default(),
+        };
+        let sf = st.load();
+        // /server: живой статус
+        let rep = server_report(&st, &sf, "144.31").await;
+        println!("── /server ──\n{rep}");
+        assert!(
+            (rep.contains("аптайм") || rep.contains("uptime")) && rep.contains("sing-box"),
+            "server report: {rep}"
+        );
+        // /restart: реальный рестарт (тестовая нода — безопасно)
+        let rep2 = node_restart_cmd(&st, &sf, "144.31").await;
+        println!("── /restart ──\n{rep2}");
+        assert!(rep2.contains("sing-box: active"), "restart верифицирован: {rep2}");
+        // /apply: merged из стора (= кнопка UI, идемпотентно)
+        let rep3 = node_apply_cmd(&st, "144.31").await;
+        println!("── /apply ──\n{rep3}");
+        assert!(
+            (rep3.contains("merged применён") || rep3.contains("merged applied"))
+                && !rep3.contains("ошибка")
+                && !rep3.contains("failed"),
+            "apply ok: {rep3}"
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_gated_commands() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(&dir);
         // не админ: /link не выполняется → помощь по умолчанию? Нет: arm с
         // guard не матчится → fallthrough → help.
-        let reply = handle_text(&st, 1, 1, "/link alice");
+        let reply = handle_text(&st, 1, 1, "/link alice").await;
         assert_eq!(reply, Some(t(RU, "Bot help").to_string()));
         // админ: уходит в handle_link → usage (пустой arg)
         let mut st_admin = state(&dir);
         st_admin.cfg.admin_ids = List(vec![1]);
-        let reply = handle_text(&st_admin, 1, 1, "/link");
+        let reply = handle_text(&st_admin, 1, 1, "/link").await;
         assert_eq!(reply, Some(t(RU, "Bot link usage").to_string()));
     }
 
