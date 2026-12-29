@@ -157,23 +157,16 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let write_lock = Arc::new(Mutex::new(()));
     let bot_cfg = {
         let sf = store::read_store_typed(&sp).map(|(s, _)| s).unwrap_or_default();
-        let cfg = bot::cfg_ready(&sf.settings.as_ref().and_then(|s| s.telegram_bot.clone()));
-        let lang = i18n::normalize(
-            &sf.settings
-                .as_ref()
-                .and_then(|s| s.language.clone())
-                .unwrap_or_default(),
-        );
-        cfg.map(|c| bot::BotState {
+        bot::cfg_ready(&sf.settings.as_ref().and_then(|s| s.telegram_bot.clone()))
+    };
+    if let Some(cfg) = bot_cfg {
+        // Отдельный поток+runtime (teloxide dispatch вешает чужой runtime);
+        // язык/админы/notify бот читает из стора на каждом обращении.
+        bot::spawn(bot::BotState {
             store_path: sp.clone(),
             write_lock: write_lock.clone(),
-            cfg: c,
-            lang,
-        })
-    };
-    if let Some(st) = bot_cfg {
-        // Отдельный поток+runtime (teloxide dispatch вешает чужой runtime)
-        bot::spawn(st);
+            cfg,
+        });
     } else {
         eprintln!("telegram bot выключен (settings.telegram_bot.enabled=false или токена нет)");
     }

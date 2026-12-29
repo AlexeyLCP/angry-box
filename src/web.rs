@@ -13,7 +13,7 @@
 //! = один стор, split-brain исключён каноническим путём из v0.8.18).
 
 use crate::i18n::{normalize, t, Lang};
-use crate::model::StoreFile;
+use crate::model::{s, List, StoreFile};
 use crate::store;
 use crate::subs;
 use crate::usersvc;
@@ -52,6 +52,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/users", get(users_page).post(user_add))
         .route("/ui/users/{id}/links", get(user_links))
         .route("/ui/subs", get(subs_page))
+        .route("/ui/settings", get(settings_page).post(settings_save))
         // ПУБЛИЧНЫЙ эндпоинт (вне auth): клиентские приложения Basic-Auth
         // не шлют — как в Go (registration на mux напрямую).
         .route("/sub/{token}", get(sub_endpoint))
@@ -500,6 +501,165 @@ async fn node_relay(
     }
 }
 
+// ─── Settings (шаг 8 срез 2): язык, SNI, бот ────────────────────────────────
+
+/// Чистая функция сохранения формы настроек. Возвращает заметку: нужна ли
+/// перезагрузка serve (токен/enable — холодные; язык/админы/notify — горячие).
+fn apply_settings_form(
+    sf: &mut StoreFile,
+    language: &str,
+    sni: &str,
+    bot_enabled: bool,
+    bot_token: &str,
+    bot_admin: &str,
+    bot_notify: &str,
+) -> &'static str {
+    let settings = sf.settings.get_or_insert_with(Default::default);
+    settings.language = Some(language.to_string());
+    settings.default_reality_sni = Some(sni.trim().to_string());
+
+    let cfg = settings.telegram_bot.get_or_insert_with(Default::default);
+    cfg.enabled = bot_enabled;
+    if !bot_token.trim().is_empty() {
+        cfg.token = Some(bot_token.trim().to_string());
+    }
+    cfg.admin_ids = List(
+        bot_admin
+            .split(',')
+            .filter_map(|x| x.trim().parse().ok())
+            .collect(),
+    );
+    cfg.notify_chat_id = bot_notify.trim().parse().unwrap_or(0);
+    if bot_token.trim().is_empty() {
+        "ok"
+    } else {
+        "restart-serve"
+    }
+}
+
+fn settings_page_html(sf: &StoreFile, lang: Lang, saved: bool) -> String {
+    let settings = sf.settings.as_ref();
+    let lang_cur = settings.map(|x| s_ref(x.language.as_deref())).unwrap_or("ru");
+    let sni_cur = settings.map(|x| s_ref(x.default_reality_sni.as_deref())).unwrap_or("");
+    let (bot_enabled, bot_token_set, admins, notify) = settings
+        .and_then(|x| x.telegram_bot.as_ref())
+        .map(|c| {
+            (
+                c.enabled,
+                s(&c.token).is_empty(),
+                c.admin_ids
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                c.notify_chat_id,
+            )
+        })
+        .unwrap_or((false, true, String::new(), 0));
+    let sel = |v: &str, cur: &str| if v == cur { " selected" } else { "" };
+    let saved_note = if saved {
+        format!("<div class=\"alert alert-success\">{}</div>", t(lang, "settings.saved"))
+    } else {
+        String::new()
+    };
+    format!(
+        "{saved_note}\
+<h1 class=\"text-2xl mb-4\">{}</h1>\
+<form method=\"post\" action=\"/ui/settings\" class=\"card bg-base-200 p-6 gap-4\">\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<select name=\"language\" class=\"select select-bordered w-full\">\
+<option value=\"ru\"{}>Русский</option>\
+<option value=\"en\"{}>English</option>\
+</select></div>\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<input name=\"sni\" value=\"{}\" class=\"input input-bordered w-full\" placeholder=\"www.microsoft.com\"></div>\
+<div class=\"divider\"></div>\
+<h2 class=\"text-lg\">{}</h2>\
+<label class=\"label cursor-pointer\"><span class=\"label-text\">{}</span>\
+<input type=\"checkbox\" name=\"bot_enabled\" class=\"checkbox\"{}></label>\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<input name=\"bot_token\" type=\"password\" value=\"\" class=\"input input-bordered w-full\" placeholder=\"{}\"></div>\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<input name=\"bot_admin\" value=\"{}\" class=\"input input-bordered w-full\"></div>\
+<div><label class=\"label\"><span class=\"label-text\">{}</span></label>\
+<input name=\"bot_notify\" value=\"{}\" class=\"input input-bordered w-full\"></div>\
+<p class=\"text-sm opacity-70\">{}</p>\
+<button class=\"btn btn-primary mt-2\">{}</button>\
+</form>",
+        t(lang, "settings.title"),
+        t(lang, "settings.language"),
+        sel("ru", lang_cur),
+        sel("en", lang_cur),
+        t(lang, "settings.sni"),
+        sni_cur,
+        t(lang, "settings.bot_title"),
+        t(lang, "settings.bot_enabled"),
+        if bot_enabled { " checked" } else { "" },
+        t(lang, "settings.bot_token"),
+        if bot_token_set { "•••••" } else { "" },
+        t(lang, "settings.bot_admin"),
+        admins,
+        t(lang, "settings.bot_notify"),
+        notify,
+        t(lang, "settings.bot_note"),
+        t(lang, "common.save"),
+    )
+}
+
+fn s_ref(v: Option<&str>) -> &str {
+    v.unwrap_or("")
+}
+
+async fn settings_page(State(st): State<AppState>, jar: CookieJar) -> Response {
+    authed(&st, &jar, Html({
+        let sf = load_store(&st);
+        let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
+        layout(lang, &t(lang, "settings.title"), "settings", &settings_page_html(&sf, lang, false))
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct SettingsForm {
+    pub language: String,
+    pub sni: String,
+    pub bot_enabled: Option<String>,
+    pub bot_token: String,
+    pub bot_admin: String,
+    pub bot_notify: String,
+}
+
+async fn settings_save(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    Form(f): Form<SettingsForm>,
+) -> Response {
+    if !session_ok(&jar, &st) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    let mut sf = load_store(&st);
+    let lang = normalize(&f.language);
+    let need_restart = apply_settings_form(
+        &mut sf,
+        &f.language,
+        &f.sni,
+        f.bot_enabled.is_some(),
+        &f.bot_token,
+        &f.bot_admin,
+        &f.bot_notify,
+    );
+    let save_res = save_store(&st, &sf);
+    let note = match (save_res, need_restart) {
+        (Err(e), _) => e,
+        (_, "restart-serve") => t(lang, "settings.bot_restart").to_string(),
+        _ => String::new(),
+    };
+    let mut body = settings_page_html(&sf, lang, true);
+    if !note.is_empty() {
+        body = format!("<div class=\"alert alert-warning\">{note}</div>{body}");
+    }
+    Html(layout(lang, &t(lang, "settings.title"), "settings", &body)).into_response()
+}
+
 async fn users_page(State(st): State<AppState>, jar: CookieJar) -> Response {    authed(&st, &jar, Html({
         let sf = load_store(&st);
         let lang = normalize(&sf.settings.as_ref().map(|s| s.language.clone().unwrap_or_default()).unwrap_or_default());
@@ -822,4 +982,77 @@ async fn sub_endpoint(
 
 fn not_found() -> Response {
     (axum::http::StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::PanelSettings;
+
+    fn sf_with_bot() -> StoreFile {
+        let mut sf = StoreFile::new();
+        sf.settings = Some(PanelSettings {
+            language: Some("ru".into()),
+            telegram_bot: Some(crate::model::TelegramBotConfig {
+                enabled: true,
+                token: Some("old-token".into()),
+                admin_ids: List(vec![1]),
+                notify_chat_id: 111,
+            }),
+            ..Default::default()
+        });
+        sf
+    }
+
+    #[test]
+    fn settings_merge_keeps_token_when_empty() {
+        let mut sf = sf_with_bot();
+        let note = apply_settings_form(&mut sf, "en", "cloudflare.com", true, "", "42, 7", "999");
+        assert_eq!(note, "ok");
+        let stg = sf.settings.as_ref().unwrap();
+        assert_eq!(stg.language.as_deref(), Some("en"));
+        assert_eq!(stg.default_reality_sni.as_deref(), Some("cloudflare.com"));
+        let bot = stg.telegram_bot.as_ref().unwrap();
+        assert!(bot.enabled);
+        assert_eq!(s(&bot.token), "old-token", "пустой токен = не трогаем");
+        assert_eq!(bot.admin_ids.0, vec![42, 7]);
+        assert_eq!(bot.notify_chat_id, 999);
+    }
+
+    #[test]
+    fn settings_merge_new_token_needs_restart() {
+        let mut sf = sf_with_bot();
+        let note = apply_settings_form(&mut sf, "ru", "", false, "new-token", "", "0");
+        assert_eq!(note, "restart-serve");
+        let stg = sf.settings.as_ref().unwrap();
+        assert_eq!(
+            stg.telegram_bot.as_ref().unwrap().token.as_deref(),
+            Some("new-token")
+        );
+        assert!(!stg.telegram_bot.as_ref().unwrap().enabled);
+        assert!(stg.telegram_bot.as_ref().unwrap().admin_ids.0.is_empty());
+        // пустые поля → настройки обнуляются (форма = полное состояние)
+        assert_eq!(stg.default_reality_sni.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn settings_creates_bot_config_if_absent() {
+        let mut sf = StoreFile::new();
+        let note = apply_settings_form(&mut sf, "ru", "", true, "tok", "5", "1");
+        assert_eq!(note, "restart-serve");
+        let bot = sf.settings.unwrap().telegram_bot.unwrap();
+        assert!(bot.enabled);
+        assert_eq!(s(&bot.token), "tok");
+        assert_eq!(bot.admin_ids.0, vec![5]);
+    }
+
+    #[test]
+    fn settings_page_renders_form() {
+        let sf = sf_with_bot();
+        let html = settings_page_html(&sf, crate::i18n::Lang("ru"), true);
+        assert!(html.contains("alert alert-success"));
+        assert!(html.contains("name=\"language\""));
+        assert!(html.contains("name=\"bot_admin\""));
+        assert!(html.contains("value=\"1\""), "админы подставлены");
+    }
 }

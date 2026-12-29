@@ -86,8 +86,6 @@ pub struct BotState {
     pub store_path: PathBuf,
     pub write_lock: Arc<Mutex<()>>,
     pub cfg: TelegramBotConfig,
-    /// Панельный язык (бот обслуживает язык флота, не per-user локали).
-    pub lang: Lang,
 }
 
 impl BotState {
@@ -104,12 +102,17 @@ impl BotState {
         }
     }
 
-    fn is_admin(&self, id: i64) -> bool {
+    /// Админы — из стора (горячая перезагрузка через настройки), fallback —
+    /// стартовый конфиг.
+    fn is_admin(&self, sf: &StoreFile, id: i64) -> bool {
+        if let Some(cfg) = sf.settings.as_ref().and_then(|s| s.telegram_bot.as_ref()) {
+            return cfg.admin_ids.iter().any(|a| *a == id) || self.cfg.admin_ids.iter().any(|a| *a == id);
+        }
         self.cfg.admin_ids.iter().any(|a| *a == id)
     }
 
-    fn lang(&self) -> Lang {
-        self.lang
+    fn lang(&self, sf: &StoreFile) -> Lang {
+        lang_of(sf)
     }
 }
 
@@ -180,29 +183,33 @@ fn handle_text(st: &BotState, from: i64, _chat: i64, text: &str) -> Option<Strin
     let fields: Vec<&str> = text.split_whitespace().collect();
     let cmd = fields.first()?.to_lowercase();
     let arg = if fields.len() > 1 { fields[1..].join(" ") } else { String::new() };
+    let sf = st.load();
+    let admin = st.is_admin(&sf, from);
+    let lang = st.lang(&sf);
     match cmd.as_str() {
-        "/start" => Some(handle_start(st, from, &arg)),
-        "/status" => Some(handle_status(st, from)),
-        "/config" => Some(handle_config(st, from)),
-        "/online" if st.is_admin(from) => Some(online_report(st)),
-        "/nodes" if st.is_admin(from) => Some(nodes_report(st)),
-        "/users" if st.is_admin(from) => Some(users_report(st)),
-        "/link" if st.is_admin(from) => Some(handle_link(st, &arg)),
-        _ => Some(t(st.lang(), "Bot help").to_string()),
+        "/start" => Some(handle_start(st, &sf, from, &arg)),
+        "/status" => Some(handle_status(st, &sf, from)),
+        "/config" => Some(handle_config(st, &sf, from)),
+        "/online" if admin => Some(online_report(st, &sf)),
+        "/nodes" if admin => Some(nodes_report(st, &sf)),
+        "/users" if admin => Some(users_report(st, &sf)),
+        "/link" if admin => Some(handle_link(st, &sf, &arg)),
+        _ => Some(t(lang, "Bot help").to_string()),
     }
 }
 
 /// /start: привязка аккаунта через одноразовый код (/link). Без кода —
 /// подсказка + свой numeric ID (нужен, чтобы стать админом).
-fn handle_start(st: &BotState, from: i64, code: &str) -> String {
+fn handle_start(st: &BotState, sf: &StoreFile, from: i64, code: &str) -> String {
+    let lang = st.lang(sf);
     if code.is_empty() {
-        return fmt_go(t(st.lang(), "Bot start hint"), &[&from.to_string()]);
+        return fmt_go(t(lang, "Bot start hint"), &[&from.to_string()]);
     }
     // Лимитер брутфорса: публичный бот = публичная атака-поверхность.
     if !bind_allowed(from) {
-        return t(st.lang(), "Bot code not found").to_string();
+        return t(lang, "Bot code not found").to_string();
     }
-    let mut sf = st.load();
+    let mut sf = sf.clone();
     let now = now_unix();
     for u in sf.users.iter_mut() {
         let uc = s(&u.telegram_bind_code);
@@ -223,30 +230,31 @@ fn handle_start(st: &BotState, from: i64, code: &str) -> String {
         let (uid, name) = (u.id.clone(), u.name.clone());
         write_audit(&mut sf, "telegram-bind", &uid, &format!(r#"{{"telegram_id":{from}}}"#));
         st.save(&sf);
-        return fmt_go(t(st.lang(), "Bot bound"), &[&name]);
+        return fmt_go(t(lang, "Bot bound"), &[&name]);
     }
     bind_record_fail(from);
-    t(st.lang(), "Bot code not found").to_string()
+    t(lang, "Bot code not found").to_string()
 }
 
 /// /status: админ → сводка флота; привязанный → свой статус.
-fn handle_status(st: &BotState, from: i64) -> String {
-    if st.is_admin(from) {
-        return users_report(st);
+fn handle_status(st: &BotState, sf: &StoreFile, from: i64) -> String {
+    let lang = st.lang(sf);
+    if st.is_admin(sf, from) {
+        return users_report(st, sf);
     }
-    let sf = st.load();
-    match user_by_telegram(&sf, from) {
-        None => t(st.lang(), "Bot not bound").to_string(),
-        Some(u) => user_status_text(u, st.lang()),
+    match user_by_telegram(sf, from) {
+        None => t(lang, "Bot not bound").to_string(),
+        Some(u) => user_status_text(u, lang),
     }
 }
 
 /// /config: ссылки подписок привязанного юзера — по нодам с caddy +
 /// tls_domain (v2: caddy раздаёт /sub из SUB_DIR; Go ждал утилиту "sub").
-fn handle_config(st: &BotState, from: i64) -> String {
-    let mut sf = st.load();
+fn handle_config(st: &BotState, sf: &StoreFile, from: i64) -> String {
+    let lang = st.lang(sf);
+    let mut sf = sf.clone();
     let Some(idx) = sf.users.iter().position(|u| u.telegram_id == Some(from)) else {
-        return t(st.lang(), "Bot not bound").to_string();
+        return t(lang, "Bot not bound").to_string();
     };
     if s(&sf.users[idx].subscription_token).is_empty() {
         sf.users[idx].subscription_token = Some(crate::usersvc::mint_subscription_token());
@@ -261,31 +269,32 @@ fn handle_config(st: &BotState, from: i64) -> String {
         .map(|n| format!("https://{}/sub/{}", s(&n.tls_domain), token))
         .collect();
     if lines.is_empty() {
-        return format!("{}\ntoken: {}", t(st.lang(), "Bot config no nodes"), token);
+        return format!("{}\ntoken: {}", t(lang, "Bot config no nodes"), token);
     }
-    format!("{}\n{}", t(st.lang(), "Bot config links"), lines.join("\n"))
+    format!("{}\n{}", t(lang, "Bot config links"), lines.join("\n"))
 }
 
 /// /link: одноразовый код привязки для юзера (по имени или ID).
-fn handle_link(st: &BotState, arg: &str) -> String {
+fn handle_link(st: &BotState, sf: &StoreFile, arg: &str) -> String {
+    let lang = st.lang(sf);
     let arg = arg.trim();
     if arg.is_empty() {
-        return t(st.lang(), "Bot link usage").to_string();
+        return t(lang, "Bot link usage").to_string();
     }
-    let mut sf = st.load();
+    let mut sf = sf.clone();
     let Some(u) = sf
         .users
         .iter_mut()
         .find(|u| u.id.eq_ignore_ascii_case(arg) || u.name.eq_ignore_ascii_case(arg))
     else {
-        return fmt_go(t(st.lang(), "Bot user not found"), &[&format!("{arg:?}")]);
+        return fmt_go(t(lang, "Bot user not found"), &[&format!("{arg:?}")]);
     };
     let code = crate::crypto::random_hex(16);
     u.telegram_bind_code = Some(code.clone());
     u.telegram_bind_code_at = Some(now_rfc3339());
     let name = u.name.clone();
     st.save(&sf);
-    fmt_go(t(st.lang(), "Bot link issued"), &[&name, &code, &code])
+    fmt_go(t(lang, "Bot link issued"), &[&name, &code, &code])
 }
 
 fn user_by_telegram(sf: &StoreFile, id: i64) -> Option<&User> {
@@ -304,8 +313,8 @@ fn user_online(u: &User, now: i64) -> bool {
     }
 }
 
-fn online_report(st: &BotState) -> String {
-    let sf = st.load();
+fn online_report(st: &BotState, sf: &StoreFile) -> String {
+    let lang = st.lang(sf);
     let now = now_unix();
     let mut names = Vec::new();
     let mut total = 0;
@@ -319,18 +328,18 @@ fn online_report(st: &BotState) -> String {
         }
     }
     if names.is_empty() {
-        return fmt_go(t(st.lang(), "Bot online none"), &[&total.to_string()]);
+        return fmt_go(t(lang, "Bot online none"), &[&total.to_string()]);
     }
     fmt_go(
-        t(st.lang(), "Bot online list"),
+        t(lang, "Bot online list"),
         &[&names.len().to_string(), &total.to_string(), &names.join(", ")],
     )
 }
 
-fn nodes_report(st: &BotState) -> String {
-    let sf = st.load();
+fn nodes_report(st: &BotState, sf: &StoreFile) -> String {
+    let lang = st.lang(sf);
     if sf.node_infos.is_empty() {
-        return t(st.lang(), "Bot nodes none").to_string();
+        return t(lang, "Bot nodes none").to_string();
     }
     sf.node_infos
         .iter()
@@ -345,8 +354,8 @@ fn nodes_report(st: &BotState) -> String {
         .join("\n")
 }
 
-fn users_report(st: &BotState) -> String {
-    let sf = st.load();
+fn users_report(st: &BotState, sf: &StoreFile) -> String {
+    let lang = st.lang(sf);
     let (mut active, mut expired, mut on_hold) = (0, 0, 0);
     for u in sf.users.iter() {
         match u.compute_status() {
@@ -357,7 +366,7 @@ fn users_report(st: &BotState) -> String {
         }
     }
     fmt_go(
-        t(st.lang(), "Bot users summary"),
+        t(lang, "Bot users summary"),
         &[
             &sf.users.len().to_string(),
             &active.to_string(),
@@ -426,7 +435,7 @@ pub fn tick_users(sf: &mut StoreFile, now: i64) -> Vec<(i64, String)> {
         if s(&u.expire_strategy) == crate::model::EXPIRE_START_ON_FIRST_USE
             && !crate::model::is_set(&u.first_use_at)
         {
-            if let Some(deadline) = parse_ts(&u.activation_deadline) {
+            if let Some(_deadline) = parse_ts(&u.activation_deadline) {
                 let still_valid = match parse_ts(&u.expires_at) {
                     Some(exp) => now <= exp.unix_timestamp(),
                     None => false,
@@ -555,16 +564,17 @@ pub fn cfg_ready(cfg: &Option<TelegramBotConfig>) -> Option<TelegramBotConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{List, PanelSettings, UTILITY_CADDY};
+    use crate::model::{List, UTILITY_CADDY};
 
     fn state(dir: &tempfile::TempDir) -> BotState {
         BotState {
             store_path: dir.path().join("store.json"),
             write_lock: Arc::new(Mutex::new(())),
             cfg: TelegramBotConfig::default(),
-            lang: normalize("ru"),
         }
     }
+
+    const RU: Lang = Lang("ru");
 
     fn user(expire_strategy: &str, expires_in: i64) -> User {
         User {
@@ -690,10 +700,10 @@ mod tests {
     fn start_hint_and_unknown_code() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(&dir);
-        let reply = handle_start(&st, 424242, "");
+        let reply = handle_start(&st, &st.load(), 424242, "");
         assert!(reply.contains("424242"), "подсказка содержит Telegram ID");
-        let reply = handle_start(&st, 424243, "deadbeef");
-        assert_eq!(reply, t(st.lang, "Bot code not found"));
+        let reply = handle_start(&st, &st.load(), 424243, "deadbeef");
+        assert_eq!(reply, t(RU, "Bot code not found"));
     }
 
     #[test]
@@ -704,7 +714,7 @@ mod tests {
         let mut sf = StoreFile::new();
         sf.users.0.push(User { id: "u1".into(), name: "alice".into(), active: true, ..Default::default() });
         st.save(&sf);
-        let reply = handle_link(&st, "alice");
+        let reply = handle_link(&st, &st.load(), "alice");
         let code = reply
             .split_whitespace()
             .filter(|w| w.len() == 32 && w.chars().all(|c| c.is_ascii_hexdigit()))
@@ -712,7 +722,7 @@ mod tests {
             .expect("код 16 байт hex в ответе")
             .to_string();
         // юзер: /start <код> в пределах TTL → привязан
-        let reply = handle_start(&st, 777, &code);
+        let reply = handle_start(&st, &st.load(), 777, &code);
         assert!(reply.contains("alice"), "привязка: {reply}");
         let sf = st.load();
         assert_eq!(sf.users[0].telegram_id, Some(777));
@@ -738,8 +748,8 @@ mod tests {
             ..Default::default()
         });
         st.save(&sf);
-        let reply = handle_start(&st, 777, "ABC123");
-        assert_eq!(reply, t(st.lang, "Bot code not found"), "код старше TTL");
+        let reply = handle_start(&st, &st.load(), 777, "ABC123");
+        assert_eq!(reply, t(RU, "Bot code not found"), "код старше TTL");
         assert_eq!(st.load().users[0].telegram_id, None);
     }
 
@@ -750,11 +760,35 @@ mod tests {
         // не админ: /link не выполняется → помощь по умолчанию? Нет: arm с
         // guard не матчится → fallthrough → help.
         let reply = handle_text(&st, 1, 1, "/link alice");
-        assert_eq!(reply, Some(t(st.lang, "Bot help").to_string()));
+        assert_eq!(reply, Some(t(RU, "Bot help").to_string()));
         // админ: уходит в handle_link → usage (пустой arg)
         let mut st_admin = state(&dir);
-        st_admin.cfg.admin_ids = List(vec![1]);        let reply = handle_text(&st_admin, 1, 1, "/link");
-        assert_eq!(reply, Some(t(st_admin.lang, "Bot link usage").to_string()));
+        st_admin.cfg.admin_ids = List(vec![1]);
+        let reply = handle_text(&st_admin, 1, 1, "/link");
+        assert_eq!(reply, Some(t(RU, "Bot link usage").to_string()));
+    }
+
+    #[test]
+    fn admins_hot_reload_from_store() {
+        // Админы читаются из СТОРА на каждом обращении (настройки применились
+        // без перезапуска бота).
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(&dir);
+        let mut sf = StoreFile::new();
+        sf.settings = Some(crate::model::PanelSettings {
+            telegram_bot: Some(TelegramBotConfig {
+                enabled: true,
+                admin_ids: List(vec![42]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        st.save(&sf);
+        assert!(st.is_admin(&sf, 42));
+        assert!(!st.is_admin(&sf, 1), "не в списке — не админ");
+        // в сторе нет бота → fallback на стартовый cfg
+        let sf_empty = StoreFile::new();
+        assert!(!st.is_admin(&sf_empty, 42));
     }
 
     #[test]
@@ -780,7 +814,7 @@ mod tests {
         });
         sf.node_infos.0.push(n);
         st.save(&sf);
-        let reply = handle_config(&st, 777);
+        let reply = handle_config(&st, &st.load(), 777);
         assert!(reply.contains("https://vpn.example.com/sub/tok"), "{reply}");
     }
 }

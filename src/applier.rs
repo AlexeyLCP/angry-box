@@ -322,7 +322,6 @@ mod live {
         }
         let (mut client, sf, addr) = connect_live().await;
         let node = sf.node_infos.iter().find(|n| !n.inbounds.is_empty()).expect("нода с инбаундами");
-        let node_id = node.host.id.clone();
 
         // 0. исходный конфиг — для восстановления после теста
         let original = client.download_file("/etc/sing-box/config.json").await.unwrap();
