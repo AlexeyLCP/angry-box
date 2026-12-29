@@ -4,6 +4,75 @@ All notable changes to Angry-box are documented here. Versions follow a light
 semver: patch (0.x.Y) for fixes/hardening within the v0.2 product focus, minor
 (0.Y.0) for new protocols/features. The format is based on Keep a Changelog.
 
+## [v0.12.0] — 2026-12-29
+
+### ⚙️ v2: живой контур + интерфейс + AWG — v2 устанавливается сам
+
+Первый большой прогон v2 на реальном сервере (n1), полный операторский цикл
+через интерфейс, AWG из UI. v2-binary теперь в релизных артефактах и ставится
+на сервер одной командой.
+
+**Что изменилось**
+
+- **Живые проверки на n1**: probe/TOFU, inspect, add-node, adopt-panel (импорт
+  живого x-ui), replace-panel (полный цикл с rollback), install-caddy, subs
+  push, реле панели (curl с ноды → локальная панель), бот. 8 живых багов
+  найдено и починено (TOFU first-seen, Eof≠терминал в ssh-каналах, импорт
+  сайдкар-кредов, DNS detour, Caddyfile try_files, teloxide-дедлок,
+  RawURL-ключи против awg-quick, CLI-доверия ключа).
+- **Интерфейс**: дашборд с KPI-карточками, «Паутина» (SVG-граф нод и цепей,
+  клик по ноде → карточка), нода с вкладками (Протоколы / Утилиты / Клиенты),
+  chains (создание/топология/деплой), settings (горячая перезагрузка), users,
+  subs. Всё перелинковано.
+- **Инбаунды из UI**: создание (vless-reality/naive/mieru/trusttunnel;
+  материал один раз — Rule 5), удаление standalone, деплой кнопкой
+  «Применить merged-конфиг» (ApplyMergedNode).
+- **AWG material pipeline** (ship-first №1): standalone AWG-инбаунд из UI
+  (kernel awg-quick, версии 1.5/2), материал (StdEncoding-ключи, seed
+  phenomenonRT — детерминированные параметры сервер=клиент), kernel-деплой с
+  rollback обеих прослоек, клиентский .conf на странице юзера.
+- **Self-install**: `ssh install-self` — панель v2 ставится на сервер одной
+  командой (headless-инстанс: systemd unit, store /var/lib/angry-box; доступ
+  извне через реле). Rust-артефакты (static musl amd64/arm64) теперь в
+  релизе.
+- **125 тестов**; store байт-совместим; TUIC/Hysteria2 заморожены.
+
+⚠️ Осторожно при эксплуатации!
+
+---
+
+### ⚙️ v2: live circuit + interface + AWG — v2 installs itself
+
+First big live run of v2 on a real server (n1), the full operator loop through
+the interface, AWG from the UI. The v2 binary now ships in release artifacts
+and installs on a server with one command.
+
+**What changed**
+
+- **Live checks on n1**: probe/TOFU, inspect, add-node, adopt-panel (import of
+  a live x-ui), replace-panel (full cycle with rollback), install-caddy, subs
+  push, panel relay (curl from the node → local panel), bot. 8 live bugs found
+  and fixed.
+- **Interface**: dashboard with KPI cards, the "web" (SVG graph of nodes and
+  chains, click a node → card), node card with tabs (Protocols / Utilities /
+  Clients), chains, settings (hot reload), users, subs — all cross-linked.
+- **Inbounds from the UI**: create (vless-reality/naive/mieru/trusttunnel;
+  material generated once — Rule 5), standalone delete, deploy via Apply
+  merged config.
+- **AWG material pipeline** (ship-first №1): standalone AWG inbound from the
+  UI (kernel awg-quick, versions 1.5/2), material (StdEncoding keys, seed
+  phenomenonRT — deterministic server=client params), kernel deploy with both
+  layers rollback, client .conf on the user page.
+- **Self-install**: `ssh install-self` — the v2 panel installs on a server
+  with one command (headless instance: systemd unit, store /var/lib/angry-box;
+  external access via relay). Rust artifacts (static musl amd64/arm64) now in
+  the release.
+- **125 tests**; store byte-compatible; TUIC/Hysteria2 frozen.
+
+⚠️ Use with care!
+
+---
+
 ## [v0.11.0] — 2026-12-28
 
 ### ⚙️ v2: roadmap закрыт — цепи, панель на сервере, телеграм-бот
