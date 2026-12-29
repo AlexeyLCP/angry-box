@@ -142,6 +142,13 @@ Naive+Mieru.
     (data-plane e2e — с устройства AmneziaWG). Осталось: AWG chain-entry/
     transport (материал на цепях), AWG3 userspace fallback, apt-установка
     amneziawg на свежих нодах, HTMX-фрагменты.
+    SELF-INSTALL (п.4) ГОТОВ: ssh install-self (headless-инстанс: systemd
+    unit angry-box.service, store /var/lib/angry-box, тарболл релиза со
+    стабильными именами angry-box-v2-linux-<arch>.tar.gz + sha256
+    fail-closed + install.sh в тарболле; env ANGRY_SELF_URL — зеркала).
+    Rust-артефакты (static musl amd64/arm64) в релизе с v0.12.0.
+    Режим «бот» = тот же serve с ботом в настройках (отдельный режим —
+    по запросу).
 9. [x] Подписки per-user → `src/subs.rs` (порт subscription.go + sub_clash.go +
    sub_singbox.go): collect_user_links (единый источник ссылок), форматы
    raw/b64/clash (AWG wireguard+amnezia-wg-option, vless-reality)/singbox
