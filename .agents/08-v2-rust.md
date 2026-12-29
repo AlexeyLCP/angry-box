@@ -156,7 +156,11 @@ Naive+Mieru.
     v3 инбаунд = sing-box type:awg userspace endpoint (порт buildAWGUserIn-
     boundMultiAddr, амнезия из сида, peers-юзеры; HPK — отдельный под-срез).
     LIVE: v3 endpoint (51844) принят sing-box, kernel awg0 не пострадал.
-    Осталось: mtproxy из UI, SSH-key менеджер, HTMX-фрагменты.
+    MTPROXY ИЗ UI ГОТОВ (0f2fb4c): node-level инбаунд из стора (ListMTProxyUsers-
+    ForNode порт), назначение MTProxy-клиентов на Users-вкладке ноды (нода в
+    mtproxy_nodes + ensure секрет/домен, Rule 5), tg://proxy-ссылки на стр.
+    юзера, apply-merged рендерит инбаунд с юзерами. LIVE: TCP 8443, ee-секрет.
+    Осталось: SSH-key менеджер, NotifyAuthLockout, HTMX-фрагменты.
     SELF-INSTALL (п.4) ГОТОВ: ssh install-self (headless-инстанс: systemd
     unit angry-box.service, store /var/lib/angry-box, тарболл релиза со
     стабильными именами angry-box-v2-linux-<arch>.tar.gz + sha256
