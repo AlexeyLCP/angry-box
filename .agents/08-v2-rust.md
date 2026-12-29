@@ -131,7 +131,17 @@ Naive+Mieru.
    trusttunnel; материал один раз — Rule 5), delete только для standalone,
    деплой кнопкой apply-merged. Живой цикл на n1: add 18443 → apply →
    порт слушает → клиентская ссылка → delete → apply → закрыт.
-   Осталось: HTMX-фрагменты, adopted-карточки.
+       AWG MATERIAL PIPELINE (ship-first #1) READY: standalone AWG-inbound из UI
+    (версии 1.5/2; v3 kernel HPK — под-срез), ensure_inbound_awg_material
+    (StdEncoding-ключи [живой баг №8: RawURL отвергается awg-quick], seed
+    phenomenonRT — детерминированные параметры сервер=клиент),
+    push_config_with_awg (kernel confs + бэкап/rollback обеих прослоек +
+    ip_forward persist), клиентский .conf на странице юзера. Живой прогон
+    на n1: awg-quick@awg0 ACTIVE (51841), ядро применило jc/s/h из
+    phenomenonRT, sing-box-tun UP, FORWARD правила, клиентский .conf готов
+    (data-plane e2e — с устройства AmneziaWG). Осталось: AWG chain-entry/
+    transport (материал на цепях), AWG3 userspace fallback, apt-установка
+    amneziawg на свежих нодах, HTMX-фрагменты.
 9. [x] Подписки per-user → `src/subs.rs` (порт subscription.go + sub_clash.go +
    sub_singbox.go): collect_user_links (единый источник ссылок), форматы
    raw/b64/clash (AWG wireguard+amnezia-wg-option, vless-reality)/singbox
