@@ -145,7 +145,12 @@ Naive+Mieru.
     merged-деплой (standalone-инбаунды не затираются, Go buildMergedNodeConfig),
     коллизия awg0 — громкое предупреждение (Go #10), форма создания цепи:
     transport=awg + юзер-протокол. LIVE e2e на n1: push, awg0 active, mieru
-    пережил, restore. Осталось: AWG3 userspace fallback, apt-установка
+    пережил, restore. Осталось: AWG MULTI-EXIT BALANCER ГОТОВ (aed14b8): exit-линки из ролей нод (UI-тоггл
+    exit на карточке цепи), kernel awg-exit-nX на балансере (Table=off,
+    rp_filter=0, обфускация обоих концов из сида цепи), awg0 exit-ноды
+    (10.11.0.1/24, peer-балансер, MASQUERADE обеих подсетей), TUN-балансер
+    (include exit-интерфейсы, fallback-группа при >=2 выходах). LIVE: exit-conf
+    принят ядром n1 + restore. Осталось: AWG3 userspace fallback, apt-установка
     amneziawg на свежих нодах, mtproxy из UI, SSH-key менеджер, HTMX-фрагменты.
     SELF-INSTALL (п.4) ГОТОВ: ssh install-self (headless-инстанс: systemd
     unit angry-box.service, store /var/lib/angry-box, тарболл релиза со
